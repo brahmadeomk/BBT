@@ -73,6 +73,7 @@ function collectPiHealth({ fs = nodeFs, execFileSync = nodeExecFileSync, env = p
     load: null,
     disk: null,
     clock_synced: null,
+    clock: null,
     process_rss_mb: null,
     network: collectNetwork({ fs, execFileSync, env }),
   };
@@ -169,6 +170,8 @@ function collectPiHealth({ fs = nodeFs, execFileSync = nodeExecFileSync, env = p
   } catch {
     /* not systemd, or timedatectl unavailable */
   }
+
+  health.clock = collectClock({ fs, execFileSync, syncedBit: health.clock_synced });
 
   try {
     // Node-RED's OWN resident memory - this code runs inside it. A slow leak
@@ -510,6 +513,112 @@ function describeUplink(network) {
   return { type: type ?? null, label: iface || 'Unknown uplink', detail: '', quality: 'unknown' };
 }
 
+/**
+ * WHICH time source the panel is actually using - not merely whether it is
+ * synced (2026-09-28).
+ *
+ * `clock_synced` is one bit, and a bare "not synchronised" tells an engineer
+ * nothing they can act on. It also cannot distinguish the two states that
+ * matter operationally once a site NTP server is configured:
+ *
+ *   - synced from the SITE server, which is the intended configuration on a
+ *     network that blocks outbound UDP 123 (the common case, and the reason
+ *     `deploy/timesyncd.conf.example` exists);
+ *   - synced from the PUBLIC FALLBACK, which looks identical on the tile and
+ *     means the site server went unanswered - the panel's time now depends on
+ *     internet reachability that nothing else here depends on.
+ *
+ * systemd-timesyncd's priority (every `NTP=` server in turn, `FallbackNTP=`
+ * only if none answered) is native behaviour we configure rather than
+ * implement, so this reports whether that priority actually resolved the way
+ * the site intended.
+ *
+ * Cost: one extra `timedatectl` call (a local D-Bus round trip) and one small
+ * file read per collect. `show-timesync` predates neither Bookworm nor the
+ * deployed fleet, but an older systemd without it degrades to nulls rather
+ * than throwing.
+ */
+function parseServerList(line) {
+  return (line || '').trim().split(/\s+/).filter(Boolean);
+}
+
+function collectClock({ fs, execFileSync, syncedBit }) {
+  const clock = {
+    synced: syncedBit,
+    server: null,
+    address: null,
+    source: null,      // 'configured' | 'fallback' | 'unknown'
+    configured: [],
+    rtc: false,
+  };
+
+  try {
+    // A stock Raspberry Pi 4 has NO battery-backed clock, so this is absent on
+    // most panels and present only where a module (or a Pi 5 coin cell) was
+    // fitted. Deliberately a file test, not a spawn.
+    clock.rtc = fs.existsSync('/dev/rtc0');
+  } catch {
+    /* fs without existsSync (injected test double) */
+  }
+
+  // The site's intended priority list. Read from the main config only: a
+  // drop-in under timesyncd.conf.d would not be seen, which is why `source`
+  // reports 'unknown' rather than guessing when the server in use matches
+  // neither list.
+  let fallback = [];
+  try {
+    const conf = fs.readFileSync('/etc/systemd/timesyncd.conf', 'utf8');
+    for (const raw of conf.split('\n')) {
+      const line = raw.trim();
+      if (line.startsWith('#') || line.startsWith(';')) continue;
+      if (line.startsWith('NTP=')) clock.configured = parseServerList(line.slice(4));
+      else if (line.startsWith('FallbackNTP=')) fallback = parseServerList(line.slice(12));
+    }
+  } catch {
+    /* no timesyncd config - chrony/ntpd, or not systemd */
+  }
+
+  try {
+    const out = execFileSync('timedatectl', ['show-timesync', '--all'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: QUIET,
+    });
+    for (const raw of String(out).split('\n')) {
+      const line = raw.trim();
+      if (line.startsWith('ServerName=')) clock.server = line.slice(11) || null;
+      else if (line.startsWith('ServerAddress=')) clock.address = line.slice(14) || null;
+    }
+  } catch {
+    /* systemd too old for show-timesync, or timesyncd not in use */
+  }
+
+  if (clock.server) {
+    if (clock.configured.includes(clock.server)) clock.source = 'configured';
+    else if (fallback.includes(clock.server)) clock.source = 'fallback';
+    else clock.source = 'unknown';  // DHCP-supplied, or a drop-in we did not read
+  }
+
+  return clock;
+}
+
+/**
+ * One line for the tile: is time trustworthy, where is it coming from, and will
+ * it survive a power cut. All three are questions an engineer standing at the
+ * panel asks, and none of them was answerable before.
+ */
+function describeClock(h) {
+  const clk = h.clock || {};
+  if (h.clock_synced == null && !clk.server) return null;   // off-Pi / no systemd
+  const where = clk.server
+    ? `${clk.server}${clk.source && clk.source !== 'unknown' ? ` (${clk.source})` : ''}`
+    : 'no server';
+  const rtc = clk.rtc ? 'RTC fitted' : 'no RTC';
+  return h.clock_synced === true
+    ? `synced \u00b7 ${where} \u00b7 ${rtc}`
+    : `NOT synced \u00b7 ${where} \u00b7 ${rtc}`;
+}
+
 function summarizeSystemHealth(health, nowIso = new Date().toISOString()) {
   const h = health || {};
   const uplink = describeUplink(h.network);
@@ -524,7 +633,33 @@ function summarizeSystemHealth(health, nowIso = new Date().toISOString()) {
       warnings.push(`Disk ${rootDisk.used_pct}% full`);
     }
   }
-  if (h.clock_synced === false) warnings.push('Clock not synchronised - timestamps unreliable');
+  /*
+   * TIME (2026-09-28, from a panel found three days behind while the dashboard
+   * read "connected"). Two distinct things are worth saying, and the old single
+   * line said neither well.
+   */
+  const clk = h.clock || {};
+  if (h.clock_synced === false) {
+    // Name the server that is not answering. "Clock not synchronised" sends an
+    // engineer to look at the internet link, which is up; the actionable fact
+    // is almost always that outbound UDP 123 to THIS address is blocked.
+    const target = clk.configured && clk.configured.length ? clk.configured.join(', ') : null;
+    warnings.push(target
+      ? `Clock not synchronised - no reply from ${target}`
+      : 'Clock not synchronised - timestamps unreliable');
+  } else if (h.clock_synced === true && clk.source === 'fallback' && clk.configured && clk.configured.length) {
+    // Synced, so the time is RIGHT - but from the public pool, not the site
+    // server that was configured as first priority. The panel's time now
+    // depends on internet reachability that nothing else here depends on, and
+    // on this tile the two states are otherwise indistinguishable. Only warned
+    // when a site server was actually configured: with `NTP=` empty the pool is
+    // the intended source, and a permanent banner would be noise.
+    const via = clk.server ? ` via ${clk.server}` : '';
+    warnings.push(`Time from public fallback${via} - site NTP not answering`);
+  }
+  // A missing RTC is deliberately NOT a warning: a stock Pi 4 has no
+  // battery-backed clock, so it would be permanent, unfixable-in-software noise
+  // on every panel. It is reported in the detail line instead.
   if (h.cpu_temp_c != null && h.cpu_temp_c >= CPU_WARN_C) warnings.push(`CPU ${h.cpu_temp_c} \u00b0C`);
   if (h.load && h.load.cpus && h.load.avg5 > h.load.cpus) {
     warnings.push(`Load ${h.load.avg5} on ${h.load.cpus} cores`);
@@ -540,6 +675,7 @@ function summarizeSystemHealth(health, nowIso = new Date().toISOString()) {
     disk: rootDisk ? `${gb(rootDisk.free_mb)} free \u00b7 ${rootDisk.used_pct}% used` : null,
     uptime: formatUptime(h.uptime_sec),
     load: h.load ? `${h.load.avg1} / ${h.load.avg5} / ${h.load.avg15}${h.load.cpus ? ` (${h.load.cpus} cores)` : ''}` : null,
+    clock: describeClock(h),
     warnings,
     ok: warnings.length === 0,
     updatedTs: nowIso,

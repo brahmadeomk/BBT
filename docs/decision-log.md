@@ -8045,3 +8045,95 @@ carries the joint state explicitly.
 
 Deploy: `git pull` + **restart Node-RED** (`src/` changed) + **re-import the
 flow** (the Diagnostics template changed).
+
+---
+
+## 2026-09-28 — The panel that was three days behind
+
+**Live report:** the Diagnostics tile showed `Clock not synchronised -
+timestamps unreliable` while the Wi-Fi banner read `-45 dBm · 72.2 Mbps`.
+*"Why is time not updating even though Internet is connected?"*
+
+The tile contradicted itself in the reporter's favour: `updatedTs` is
+`new Date().toISOString()` generated **on the Pi**, and it read
+`25/9/2026, 01:03:13` three days after the fact. The probe was right.
+
+**The check was never the problem.** `timedatectl show -p NTPSynchronized
+--value` is the canonical systemd flag and was already unit-tested for
+yes/no/absent. The problem was that **nothing in this repo had ever configured
+time** — no timesyncd config, no NTP server, no commissioning step. The panel
+was using the Raspberry Pi OS default (the public Debian pool), and the site
+firewall does not let it out.
+
+**The trap in "internet is connected":** NTP is **UDP port 123**. MQTT
+(TCP 8883), the dashboard (TCP 1880) and browsing are completely unaffected by a
+firewall that drops UDP 123, which on an industrial or corporate network is the
+normal configuration. A healthy uplink is not evidence about time.
+
+### Two of the three parts are configuration, not code
+
+The requested behaviour — *configured NTP first, global NTP if the internet is
+available, sync the local RTC daily* — is mostly native:
+
+1. **Priority.** `systemd-timesyncd` contacts every server in `NTP=` in turn and
+   reaches for `FallbackNTP=` **only** when none of them answered. That *is* the
+   requested order. It needed a config file (`deploy/timesyncd.conf.example`),
+   not an implementation.
+2. **Daily RTC sync.** On a panel with an RTC the kernel's **11-minute mode**
+   already copies system time into it every 11 minutes once synchronised — far
+   more often than daily. And a **stock Raspberry Pi 4 has no battery-backed
+   clock at all**, so on most panels there is no RTC to write and `fake-hwclock`
+   is the stand-in. `deploy/bin/busduct-rtc-sync` detects which and does the
+   right one; its real contribution is the **journal line**, which answers "when
+   did this panel last hold good time?" — a question nothing could answer before.
+
+   **The one rule in that script: never persist a clock we do not trust.** It
+   writes nothing unless `NTPSynchronized` is `yes`. Saving an unsynchronised
+   clock launders a wrong time into the value believed at the next boot, so the
+   panel comes up *confidently wrong* rather than obviously unset. Same
+   reasoning as the BMS no-data sentinel three days earlier: withhold rather
+   than hand on a value you cannot stand behind. It exits **0** when it declines,
+   because a panel on a network without NTP is a known reported condition, not a
+   failed unit, and a daily failure trains people to ignore `systemctl --failed`.
+
+### The third part is the one worth building
+
+`clock_synced` is **one bit**, and it cannot distinguish the two states that
+matter once a site server is configured:
+
+- synced from the **site** NTP server — the intended configuration, and the only
+  one that works where UDP 123 is blocked;
+- synced from the **public fallback** — the time is *right*, but the site source
+  went unanswered and the panel's time now depends on internet reachability that
+  nothing else on this panel depends on.
+
+On the tile those are indistinguishable. `collectClock` now reports
+`server`/`address`/`source`/`configured`/`rtc`, and the HMI says which.
+
+Three deliberate restraints:
+
+- **A server in neither list reads `unknown`, never a guess.** DHCP option 42
+  and `timesyncd.conf.d` drop-ins both land there, and labelling one
+  "configured" would be a fabrication of exactly the kind this project keeps
+  finding.
+- **Fallback warns only when a site server was configured.** With `NTP=` empty
+  the pool *is* the operator's choice, and a permanent banner is what trains
+  people to ignore banners. (Caught in my own first run: the comment claimed the
+  guard, the code did not have it.)
+- **A missing RTC is stated, never warned.** On a Pi 4 it is permanent and
+  unfixable in software.
+
+`clock_synced` is untouched and `health.clock` is an added optional field, so
+the wire contract stays `v: 1`.
+
+### Known gap, recorded rather than fixed
+
+If a site installs **chrony** or **ntpd**, Debian disables `systemd-timesyncd`
+and `NTPSynchronized` reads `no` **on a perfectly synchronised panel** — the
+banner would stay red and be wrong. Not what happened here (the clock really was
+three days out), but it is the trap waiting if the fix is "install chrony". The
+probe does not read `chronyc tracking` yet.
+
+Deploy: `git pull` + **restart Node-RED** (`src/` changed) + **re-import the
+flow** (the tile gained a Time line) + the §13 host installs, which no pull
+carries.

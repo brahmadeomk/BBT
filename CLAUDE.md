@@ -545,6 +545,50 @@ its value is current and captioning it with an age would be a lie in the other
 direction. A **disabled** device is never marked stale — it has no value at all,
 and an age would imply the panel is waiting for one.
 
+**Time synchronisation (user request 2026-09-28, from a live report).** A panel
+found running **three days behind** while the HMI said the uplink was connected.
+Nothing in this repo had ever configured time, so the Pi was reaching for the
+public Debian pool — and **NTP is UDP 123**, which MQTT (TCP 8883) and the
+dashboard are entirely unaffected by, so "internet connected" said nothing about
+it. Three parts, and two of them are configuration rather than code:
+
+- **Priority order is NATIVE.** `systemd-timesyncd` tries every server in `NTP=`
+  in turn and reaches for `FallbackNTP=` *only* if none answered — exactly
+  "configured NTP first, public NTP second". `deploy/timesyncd.conf.example`
+  ships it; the site's own NTP server (usually the domain controller or BMS
+  supervisor) is the only source that works where UDP 123 is blocked outbound.
+- **Daily persistence** via `deploy/bin/busduct-rtc-sync` + its systemd timer
+  (daily + 10 min after boot, `Persistent=true`). **It writes nothing unless the
+  clock is NTP-synchronised** — persisting an unsynced clock launders a wrong
+  time into the value trusted at the next boot, so the panel comes up
+  confidently wrong instead of obviously unset (the same withhold-don't-hand-on
+  rule as the BMS sentinel). It detects the hardware: `hwclock --systohc` where
+  `/dev/rtc0` exists, else `fake-hwclock save`. **A stock Pi 4 has no
+  battery-backed clock at all**, and on a panel that does have one the kernel's
+  11-minute mode already writes the RTC every 11 minutes — so the daily run's
+  real value is the journal line answering *"when did this panel last hold good
+  time?"*.
+- **Visibility, because `clock_synced` is one bit.** `collectClock` adds
+  `health.clock` (`server`/`address`/`source`/`configured`/`rtc`) by reading
+  `timedatectl show-timesync --all` plus `/etc/systemd/timesyncd.conf`. It
+  distinguishes the two states that look identical on the tile: synced from the
+  **site** server (intended) versus synced from the **public fallback** (the
+  site source went unanswered, and the panel's time now depends on internet
+  reachability nothing else here depends on). A server matching neither list
+  reads **`unknown`** rather than being guessed at — DHCP option 42 and
+  `timesyncd.conf.d` drop-ins both land there. The Diagnostics **Panel & Uplink**
+  tile gains a **Time** line, and the banner names the server that is not
+  answering (`no reply from 10.0.0.5`) instead of the generic wording that sends
+  an engineer to check a working internet link. Fallback is warned about **only
+  when a site server was configured** — with `NTP=` empty the pool is the
+  intended source, and a permanent banner is what trains people to ignore
+  banners. A **missing RTC is stated, never warned**: permanent and unfixable in
+  software on a Pi 4. `clock_synced` is untouched and `health.clock` is an added
+  optional field, so the wire contract stays **`v: 1`**. Runbook:
+  `docs/pi-deployment.md` §13. **Known gap:** installing `chrony`/`ntpd` disables
+  timesyncd, and `NTPSynchronized` then reads `no` on a perfectly synced panel —
+  the probe does not read chrony yet.
+
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a
 slave (`joints[].channel`; drafts predating the column default to 1).

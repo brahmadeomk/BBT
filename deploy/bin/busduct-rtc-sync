@@ -1,0 +1,74 @@
+#!/bin/sh
+# Persist the panel's time so a reboot does not start it in 1970.
+#
+# THE ONE RULE HERE: never persist a clock we do not trust. The script writes
+# nothing unless systemd reports the system clock as NTP-synchronised. Saving an
+# unsynchronised clock is worse than saving nothing — it launders a wrong time
+# into the thing that will be believed at the next boot, and the panel comes up
+# confidently wrong instead of obviously unset. Same reasoning as the BMS
+# no-data sentinel: withhold rather than hand on a value you cannot stand behind.
+#
+# TWO KINDS OF PANEL, one script:
+#
+#   /dev/rtc0 EXISTS — a battery-backed RTC (a Pi 5 with its coin cell fitted,
+#   or a DS3231/PCF8523 module on I2C). `hwclock --systohc` writes system time
+#   into it. Note this is belt-and-braces, not the mechanism: once the clock is
+#   NTP-synchronised the Linux kernel's "11-minute mode" already copies system
+#   time into the RTC every 11 minutes by itself. The value of running this
+#   daily is that it LOGS, so "when did this panel last hold good time?" is an
+#   answerable question.
+#
+#   /dev/rtc0 ABSENT — a stock Raspberry Pi 4 has no battery-backed clock at
+#   all. There is no RTC to write, and `fake-hwclock` is the stand-in: it saves
+#   the time to disk and restores it at boot, so the panel starts at
+#   "last known" rather than at the epoch. Debian runs it hourly; this adds a
+#   save at a known time and, again, a log line.
+#
+# Install (docs/pi-deployment.md §13):
+#   sudo install -m 0755 deploy/bin/busduct-rtc-sync /usr/local/bin/busduct-rtc-sync
+#   sudo cp deploy/busduct-rtc-sync.service deploy/busduct-rtc-sync.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now busduct-rtc-sync.timer
+#
+# Check it: systemctl list-timers busduct-rtc-sync    journalctl -u busduct-rtc-sync
+set -eu
+
+log() { echo "busduct-rtc-sync: $*"; }
+
+# systemd's own flag, the same one the panel's health probe reads. `yes` means
+# an NTP server actually answered and the clock was disciplined to it - not
+# merely that an NTP client is running.
+synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo '')
+
+if [ "$synced" != "yes" ]; then
+  # Deliberately exit 0. A panel on a network without NTP is a known, reported
+  # condition (the HMI banner says so) - it is not a failed unit, and marking it
+  # failed every day would train whoever reads `systemctl --failed` to ignore it.
+  log "system clock NOT NTP-synchronised - refusing to persist an untrusted time"
+  exit 0
+fi
+
+# What time are we persisting, and where did it come from? Worth a line: this is
+# the log an engineer reads when asking whether the site NTP server was ever
+# reachable, or whether the panel has been living on the public fallback.
+server=$(timedatectl show-timesync --all 2>/dev/null \
+         | sed -n 's/^ServerName=//p' | head -n 1)
+[ -n "$server" ] || server='unknown'
+
+if [ -e /dev/rtc0 ]; then
+  if hwclock --systohc 2>/dev/null; then
+    log "hardware RTC set from system clock ($(date -Is), source ${server})"
+  else
+    # A present-but-unwritable RTC is a real fault worth failing on: the panel
+    # has the hardware and is not using it, which no other signal reports.
+    log "ERROR: /dev/rtc0 present but hwclock --systohc failed"
+    exit 1
+  fi
+elif command -v fake-hwclock >/dev/null 2>&1; then
+  fake-hwclock save
+  log "no hardware RTC; fake-hwclock saved ($(date -Is), source ${server})"
+else
+  # Nothing to persist to. Not an error - it is a statement about the hardware -
+  # but it means an unpowered panel WILL boot at the epoch, so say it plainly.
+  log "WARNING: no /dev/rtc0 and no fake-hwclock - time will not survive a reboot"
+fi

@@ -1,0 +1,61 @@
+# BusductTherMo — time synchronisation (2026-09-28).
+#
+# WHY THIS FILE EXISTS. A panel found running three days behind while the
+# dashboard said "internet connected": timestamps are `edge_utc`, so the
+# historian, the cloud correlation, every alarm `raisedTs` and the e-mail
+# subjects were all wrong, silently. Nothing in this repo had ever configured
+# time, so the panel was using whatever Raspberry Pi OS defaulted to — the
+# public Debian pool — which the site firewall does not allow out.
+#
+# THE PRIORITY ORDER IS NATIVE, NOT SOMETHING WE IMPLEMENT. systemd-timesyncd
+# contacts the servers in `NTP=` in turn, and reaches for `FallbackNTP=` ONLY
+# when none of them answered. That is exactly "configured NTP first, public
+# NTP second": it needs this file, not code.
+#
+#   NTP=          the site's own time source. Almost every installation with a
+#                 BMS has one - usually the domain controller or the BMS
+#                 supervisor - and it is the only one that works on a network
+#                 where outbound UDP 123 is blocked, which is the common case.
+#   FallbackNTP=  public pool, used only if the site source is unreachable.
+#                 Keep it: a panel on a permissive network still gets time, and
+#                 a panel whose site server is retired keeps working.
+#
+# NTP IS UDP PORT 123. The link being "up" tells you nothing about whether time
+# can get through - MQTT (TCP 8883) and the dashboard (TCP 1880) are completely
+# unaffected by a firewall that drops UDP 123. If the site cannot open it
+# outbound, an internal NTP server in `NTP=` is the answer, not a retry.
+#
+# Install (docs/pi-deployment.md §13):
+#   sudo cp deploy/timesyncd.conf.example /etc/systemd/timesyncd.conf   # then edit NTP=
+#   sudo timedatectl set-ntp true
+#   sudo systemctl restart systemd-timesyncd
+#
+# Verify WHICH source is actually in use (this is the bit that matters - a
+# panel synced from the fallback pool looks identical to one synced from the
+# site server until you ask):
+#   timedatectl show-timesync --all | grep -E 'ServerName|ServerAddress'
+#
+# The panel reports the same thing on the HMI: the Diagnostics "Panel & Uplink"
+# tile names the server in use and says "fallback" when the site source went
+# unanswered, so this is visible from the front of the cabinet.
+#
+# DHCP: where the network manager forwards DHCP option 42, those servers are
+# tried too. If `ServerName` above is not one you recognise, that is where it
+# came from. Confirm before assuming this file is being honoured.
+
+[Time]
+# The site's NTP server(s), highest priority, space-separated.
+# REPLACE THIS. Leaving it unset means every panel depends on the public pool,
+# which is the failure this file was written for.
+NTP=
+
+# Public pool, used only when nothing in NTP= answered. `2.debian.pool.ntp.org`
+# is what Raspberry Pi OS ships with; keep the vendor pool alongside any
+# regional one you add.
+FallbackNTP=2.debian.pool.ntp.org time.cloudflare.com
+
+# Defaults below are the shipped systemd values, restated so a future reader
+# does not have to go looking. Uncomment only with a reason.
+#RootDistanceMaxSec=5
+#PollIntervalMinSec=32
+#PollIntervalMaxSec=2048

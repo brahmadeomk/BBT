@@ -1,0 +1,17 @@
+# BusductTherMo — persist trusted time once a day (see deploy/bin/busduct-rtc-sync).
+#
+# Oneshot, not a daemon: it does one thing and exits. The timer below decides
+# when. Runs as root because writing /dev/rtc0 and fake-hwclock's state both
+# need it; the script exposes no arguments, so there is nothing to widen.
+
+[Unit]
+Description=BusductTherMo daily RTC / clock persistence
+Documentation=file:/usr/local/bin/busduct-rtc-sync
+# Only meaningful once the time client has had a chance to sync. The script
+# checks NTPSynchronized itself, so this is ordering, not a hard dependency -
+# a panel with timesyncd disabled must still run it and log why it did nothing.
+After=systemd-timesyncd.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/busduct-rtc-sync

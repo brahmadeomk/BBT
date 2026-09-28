@@ -468,3 +468,164 @@ describe('summarizeSystemHealth - the Device Health tile', () => {
     assert.doesNotThrow(() => summarizeSystemHealth(null));
   });
 });
+
+describe('which time source the panel is actually on (2026-09-28)', () => {
+  /*
+   * From a panel found three days behind while the dashboard read "connected".
+   * `clock_synced` is one bit and tells an engineer nothing they can act on -
+   * in particular it cannot distinguish "synced from the site NTP server" from
+   * "synced from the public pool because the site server never answered", which
+   * on a network that blocks outbound UDP 123 is the difference between the
+   * intended configuration and a panel living on borrowed time.
+   */
+  const TIMESYNC = 'ServerName=ntp.site.local\nServerAddress=10.0.0.5\nPollIntervalUSec=2min8s\n';
+  const CONF = '# comment\n[Time]\nNTP=ntp.site.local ntp2.site.local\nFallbackNTP=2.debian.pool.ntp.org\n';
+
+  const probe = ({ conf = CONF, timesync = TIMESYNC, synced = 'yes', rtc = false } = {}) =>
+    collectPiHealth({
+      fs: {
+        readFileSync: (p) => {
+          if (p === '/etc/systemd/timesyncd.conf') {
+            if (conf == null) throw new Error('ENOENT');
+            return conf;
+          }
+          throw new Error(`ENOENT: ${p}`);
+        },
+        existsSync: (p) => (p === '/dev/rtc0' ? rtc : false),
+      },
+      execFileSync: (cmd, args) => {
+        if (cmd !== 'timedatectl') throw new Error(`${cmd}: not found`);
+        if (args.includes('show-timesync')) {
+          if (timesync == null) throw new Error('unknown command');
+          return timesync;
+        }
+        return `${synced}\n`;
+      },
+      env: {},
+    }).clock;
+
+  test('names the server in use and marks it as the CONFIGURED one', () => {
+    const c = probe();
+    assert.equal(c.server, 'ntp.site.local');
+    assert.equal(c.address, '10.0.0.5');
+    assert.equal(c.source, 'configured');
+    assert.deepEqual(c.configured, ['ntp.site.local', 'ntp2.site.local']);
+  });
+
+  test('a server from FallbackNTP is reported as fallback, not as configured', () => {
+    // The whole point: the site server is not answering and the panel's time now
+    // depends on internet reachability that nothing else here depends on.
+    const c = probe({ timesync: 'ServerName=2.debian.pool.ntp.org\nServerAddress=1.2.3.4\n' });
+    assert.equal(c.source, 'fallback');
+  });
+
+  test('a server in neither list reads "unknown" rather than being guessed at', () => {
+    // DHCP option 42, or a drop-in under timesyncd.conf.d that we deliberately
+    // do not read. Claiming either label would be a fabrication.
+    const c = probe({ timesync: 'ServerName=192.168.1.1\nServerAddress=192.168.1.1\n' });
+    assert.equal(c.source, 'unknown');
+  });
+
+  test('a hardware RTC is detected by file test, not by spawning anything', () => {
+    assert.equal(probe({ rtc: true }).rtc, true);
+    assert.equal(probe({ rtc: false }).rtc, false, 'a stock Pi 4 has none');
+  });
+
+  test('an empty NTP= means the pool IS the intended source', () => {
+    const c = probe({ conf: '[Time]\nNTP=\nFallbackNTP=2.debian.pool.ntp.org\n',
+                      timesync: 'ServerName=2.debian.pool.ntp.org\n' });
+    assert.deepEqual(c.configured, []);
+    assert.equal(c.source, 'fallback');
+  });
+
+  test('commented-out settings are not read as configuration', () => {
+    const c = probe({ conf: '#NTP=ignored.example\n;FallbackNTP=also.ignored\n[Time]\nNTP=real.example\n',
+                      timesync: 'ServerName=real.example\n' });
+    assert.deepEqual(c.configured, ['real.example']);
+    assert.equal(c.source, 'configured');
+  });
+
+  test('an older systemd without show-timesync degrades to nulls, not a throw', () => {
+    const c = probe({ timesync: null });
+    assert.equal(c.server, null);
+    assert.equal(c.source, null);
+    assert.deepEqual(c.configured, ['ntp.site.local', 'ntp2.site.local'], 'the config still reads');
+  });
+
+  test('no timesyncd config at all (chrony/ntpd) still reports the server', () => {
+    const c = probe({ conf: null });
+    assert.deepEqual(c.configured, []);
+    assert.equal(c.server, 'ntp.site.local');
+    assert.equal(c.source, 'unknown', 'nothing to compare against');
+  });
+
+  test('the collector never breaks the snapshot around it', () => {
+    // Same rule as every other probe here: a health snapshot must not break the
+    // heartbeat carrying it.
+    const h = collectPiHealth({
+      fs: { readFileSync: () => { throw new Error('boom'); } },   // no existsSync either
+      execFileSync: () => { throw new Error('boom'); },
+      env: {},
+    });
+    assert.equal(h.clock.rtc, false);
+    assert.equal(h.clock.server, null);
+    assert.deepEqual(h.clock.configured, []);
+  });
+});
+
+describe('the time line on the Panel & Uplink tile (2026-09-28)', () => {
+  const { summarizeSystemHealth } = require('../../src/cloud-gateway/pi-health');
+  const base = {
+    cpu_temp_c: 45, ram_available_mb: 5300, ram_total_mb: 7600,
+    disk: [{ path: '/', free_mb: 36600, total_mb: 58000, used_pct: 37 }],
+    uptime_sec: 147600, load: { avg1: 1, avg5: 1, avg15: 1, cpus: 4 }, network: null,
+  };
+  const sum = (over) => summarizeSystemHealth({ ...base, ...over });
+
+  test('an unsynced clock NAMES the server that is not answering', () => {
+    // "Clock not synchronised" sends an engineer to look at the internet link,
+    // which is up. The actionable fact is that UDP 123 to THIS address is not
+    // getting through.
+    const s = sum({ clock_synced: false, clock: { configured: ['10.0.0.5'], server: null, rtc: false } });
+    assert.ok(s.warnings.includes('Clock not synchronised - no reply from 10.0.0.5'), s.warnings.join(' | '));
+  });
+
+  test('with no server configured it falls back to the generic wording', () => {
+    const s = sum({ clock_synced: false, clock: { configured: [], server: null, rtc: false } });
+    assert.ok(s.warnings.includes('Clock not synchronised - timestamps unreliable'));
+  });
+
+  test('synced from the site server warns about nothing', () => {
+    const s = sum({ clock_synced: true,
+                    clock: { server: 'ntp.site.local', source: 'configured', configured: ['ntp.site.local'], rtc: true } });
+    assert.deepEqual(s.warnings, []);
+    assert.equal(s.clock, 'synced · ntp.site.local (configured) · RTC fitted');
+  });
+
+  test('synced from the FALLBACK warns, because the site source is down', () => {
+    const s = sum({ clock_synced: true,
+                    clock: { server: '2.debian.pool.ntp.org', source: 'fallback', configured: ['ntp.site.local'], rtc: false } });
+    assert.ok(s.warnings.some((w) => /public fallback/.test(w)), s.warnings.join(' | '));
+  });
+
+  test('...but NOT when the pool is the intended source', () => {
+    // `NTP=` empty means the operator chose the pool. A permanent banner there
+    // would be noise, and noise is what gets banners ignored.
+    const s = sum({ clock_synced: true,
+                    clock: { server: '2.debian.pool.ntp.org', source: 'fallback', configured: [], rtc: false } });
+    assert.deepEqual(s.warnings, []);
+  });
+
+  test('a missing RTC is stated, never warned about', () => {
+    // A stock Pi 4 has no battery-backed clock. Warning would be permanent,
+    // unfixable-in-software noise on every panel in the fleet.
+    const s = sum({ clock_synced: true,
+                    clock: { server: 'ntp.site.local', source: 'configured', configured: ['ntp.site.local'], rtc: false } });
+    assert.deepEqual(s.warnings, []);
+    assert.match(s.clock, /no RTC/);
+  });
+
+  test('off-Pi there is no time line at all, rather than a misleading one', () => {
+    assert.equal(sum({ clock_synced: null, clock: null }).clock, null);
+  });
+});

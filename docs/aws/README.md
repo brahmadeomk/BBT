@@ -680,6 +680,9 @@ does — device_health covers the sensors, this covers the Pi and its uplink:
     "disk": [ { "path":"/", "mount":"/", "free_mb":17146,
                 "total_mb":29510, "used_pct":41.9 } ],
     "clock_synced":true, "process_rss_mb":186,
+    "clock": { "synced":true, "server":"ntp.site.local", "address":"10.0.0.5",
+               "source":"configured",          // configured | fallback | unknown
+               "configured":["ntp.site.local"], "rtc":false },
     "network": {
       "interface":"wlan0", "type":"wifi",           // wifi | ethernet | cellular | unknown
       "wifi": { "ssid":"Plant Floor 2", "bssid":"dc:a6:32:11:22:33",
@@ -703,6 +706,7 @@ Four of these are worth alerting on, and are not represented anywhere else:
 | `disk[].used_pct` | The SD card holds the InfluxDB historian *and* the cloud outbox. A full disk stops trend recording and stops the outbox holding messages through an outage — the two things that make an offline panel harmless. |
 | `uptime_sec` | If it *decreases* between two heartbeats the Pi rebooted. An unexplained reboot is how an intermittent brown-out announces itself; that symptom once cost a week of misdiagnosis. |
 | `clock_synced` | Timestamps are edge UTC. An unsynchronised clock corrupts historian and cloud correlation silently, and no other signal shows it. |
+| `clock.source` | **Added 2026-09-28.** `clock_synced` is one bit and cannot distinguish a panel synced from the SITE NTP server from one synced from the PUBLIC POOL because the site server never answered. The second depends on internet reachability nothing else on the panel depends on, and looks identical otherwise. `configured` also names the server(s) that went unanswered, which is the actionable part when sync fails — NTP is UDP 123, so a working MQTT link says nothing about it. `rtc` is false on a stock Pi 4 (no battery-backed clock), meaning time does not survive a power cut. An added optional field, so the contract stays `v: 1`. |
 | `low_voltage.since_boot` | Stays true after recovery — the forensic bit that catches a brown-out that has already passed. |
 
 `process_rss_mb` is Node-RED's own resident memory: the only field that catches

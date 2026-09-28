@@ -1184,6 +1184,105 @@ Key names here are read from onboard's own `org.onboard.gschema.xml`, not from
 memory. All of this is **per-user dconf** in `pi`'s profile, so it is host state
 that no `git pull` carries — it is in the table below.
 
+## 13. Time synchronisation (do this at commissioning)
+
+**Found the hard way (2026-09-28):** a panel running **three days behind** while
+the HMI said the uplink was connected. Nothing in this repo had ever configured
+time, so the Pi was reaching for the public Debian pool, which the site firewall
+does not allow out.
+
+**"Internet is connected" does not mean time works.** NTP is **UDP port 123**.
+MQTT (TCP 8883), the dashboard (TCP 1880) and any browsing are completely
+unaffected by a firewall that drops UDP 123 — which on a corporate or industrial
+network is the normal configuration, not an exception.
+
+This is not cosmetic. Timestamps are `edge_utc`: a wrong clock files historian
+points at the wrong time (and the 7-day `raw` retention can expire them on
+arrival), puts the wrong `raisedTs` on every alarm, e-mail and CSV row, breaks
+cloud correlation, and leaves a hole in every trend when the clock finally jumps.
+
+### 13a. Point the panel at the site's NTP server
+
+`systemd-timesyncd` already does exactly the priority order you want — it tries
+every server in `NTP=` in turn and reaches for `FallbackNTP=` **only** if none
+of them answered. It needs configuring, not coding.
+
+```bash
+sudo cp deploy/timesyncd.conf.example /etc/systemd/timesyncd.conf
+sudo nano /etc/systemd/timesyncd.conf      # set NTP= to the site's time server
+sudo timedatectl set-ntp true
+sudo systemctl restart systemd-timesyncd
+```
+
+Almost every site with a BMS has its own NTP server — usually the domain
+controller or the BMS supervisor. **Ask for it during commissioning**; it is the
+only source that works on a network that blocks UDP 123 outbound.
+
+### 13b. Persist the time across a power cut
+
+```bash
+sudo install -m 0755 deploy/bin/busduct-rtc-sync /usr/local/bin/busduct-rtc-sync
+sudo cp deploy/busduct-rtc-sync.service deploy/busduct-rtc-sync.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now busduct-rtc-sync.timer
+```
+
+Runs daily and once after boot. **It writes nothing unless the clock is actually
+NTP-synchronised** — persisting an unsynchronised clock launders a wrong time
+into the value that will be trusted at the next boot, so the panel comes up
+confidently wrong instead of obviously unset.
+
+What it persists depends on the hardware, and the script detects which:
+
+| Hardware | Mechanism | Note |
+|---|---|---|
+| `/dev/rtc0` present (Pi 5 with its coin cell, or a DS3231/PCF8523 module) | `hwclock --systohc` | Belt-and-braces: once synced, the kernel's **11-minute mode** already copies system time into the RTC every 11 minutes. The daily run's real value is the **journal line**. |
+| No `/dev/rtc0` (**stock Raspberry Pi 4 — no battery-backed clock at all**) | `fake-hwclock save` | Restores last-known time at boot so the panel does not start at 1970. Debian runs it hourly; this adds a known-time save and a log line. |
+
+If you need the clock to survive a long outage on a Pi 4, fit an RTC module —
+no software setting substitutes for one.
+
+### 13c. Verify, and read the result
+
+```bash
+timedatectl status                                  # synced? NTP service active?
+timedatectl show-timesync --all | grep -E 'ServerName|ServerAddress'
+systemctl list-timers busduct-rtc-sync
+journalctl -u busduct-rtc-sync -n 20 --no-pager
+```
+
+**`ServerName` is the line that matters.** A panel synced from the public pool
+looks identical to one synced from the site server until you ask — and the first
+one depends on internet reachability that nothing else on the panel depends on.
+
+The HMI reports the same thing, so this is answerable from the front of the
+cabinet: **Diagnostics → Panel & Uplink** now carries a **Time** line reading
+`synced · ntp.site.local (configured) · RTC fitted`, and warns in two distinct
+ways:
+
+| Banner | Meaning |
+|---|---|
+| `Clock not synchronised - no reply from 10.0.0.5` | The configured server is not answering. Names it, because the generic wording sends an engineer to check an internet link that is fine. |
+| `Time from public fallback via 2.debian.pool.ntp.org - site NTP not answering` | The time is **right**, but came from the fallback. Only shown when a site server was configured — with `NTP=` empty the pool is the intended source. |
+
+A missing RTC is stated on the Time line but never warned about: on a stock Pi 4
+it is permanent and unfixable in software, and a permanent banner is what trains
+people to ignore banners.
+
+### 13d. If it still will not sync
+
+1. `systemctl status systemd-timesyncd` — `masked`/`inactive` means it is simply
+   off: `sudo timedatectl set-ntp true`.
+2. `getent hosts 2.debian.pool.ntp.org` — no answer means DNS, not NTP.
+3. `timedatectl show-timesync --all` showing a `ServerAddress` but no
+   `NTPMessage` = packets leaving, nothing coming back → **UDP 123 blocked**.
+   Use an internal server (13a); retrying will not help.
+4. **If someone installs `chrony` or `ntpd`**, Debian disables
+   `systemd-timesyncd` and `NTPSynchronized` then reads `no` **even when the
+   clock is perfectly synced** — the banner would stay red on a healthy panel.
+   The probe does not currently read chrony; if a site standardises on it, that
+   is a small addition to `src/cloud-gateway/pi-health.js`.
+
 ## Updating later
 
 Whenever this repo changes (new commits pushed):
@@ -1288,6 +1387,9 @@ Anything listed there means a host file below needs re-installing.
 |---|---|---|
 | `$NR_HOME/settings.js` (`/home/pi/…` or `/root/…` — see §4) | `src/config-service/node-red/settings.js.example` | **by hand** — it is an example, never copied over a live file |
 | `/etc/busduct/nodered.env` | `deploy/nodered.env.example` | by hand (it holds this panel's real PINs) |
+| `/etc/systemd/timesyncd.conf` | `deploy/timesyncd.conf.example` | by hand (it holds this site's NTP server — see §13) |
+| `/usr/local/bin/busduct-rtc-sync` | `deploy/bin/busduct-rtc-sync` | `sudo install -m 0755 deploy/bin/busduct-rtc-sync /usr/local/bin/busduct-rtc-sync` |
+| `/etc/systemd/system/busduct-rtc-sync.{service,timer}` | `deploy/busduct-rtc-sync.{service,timer}` | `sudo cp … /etc/systemd/system/ && sudo systemctl daemon-reload` |
 | `/etc/sudoers.d/busduct-nodered` | `deploy/sudoers.d/busduct-nodered` | `sudo install -m 0440 …` |
 | `/etc/udev/rules.d/99-busduct-nano.rules` | `deploy/udev/99-busduct-nano.rules` | `sudo cp …` + `udevadm control --reload-rules` |
 | `/usr/local/bin/busduct-kiosk` | `deploy/bin/busduct-kiosk` | `sudo install -m 0755 …` |

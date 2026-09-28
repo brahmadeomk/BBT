@@ -1,0 +1,22 @@
+# BusductTherMo — daily clock persistence.
+#
+# Install (docs/pi-deployment.md §13):
+#   sudo systemctl enable --now busduct-rtc-sync.timer
+
+[Unit]
+Description=Persist BusductTherMo panel time daily
+
+[Timer]
+# Daily, plus once shortly after boot. The boot run is the useful one: it is
+# where "did this panel come up with good time?" gets answered in the journal.
+OnCalendar=daily
+OnBootSec=10min
+# Panels across a site would otherwise all write at exactly 00:00 and all hit
+# the same NTP server in the same second on the next poll.
+RandomizedDelaySec=30min
+# A panel powered off overnight would otherwise skip the run entirely and keep
+# skipping it - exactly the panel whose clock you most want persisted.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
