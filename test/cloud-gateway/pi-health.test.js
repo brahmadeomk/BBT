@@ -478,7 +478,9 @@ describe('which time source the panel is actually on (2026-09-28)', () => {
    * on a network that blocks outbound UDP 123 is the difference between the
    * intended configuration and a panel living on borrowed time.
    */
-  const TIMESYNC = 'ServerName=ntp.site.local\nServerAddress=10.0.0.5\nPollIntervalUSec=2min8s\n';
+  const TIMESYNC = 'ServerName=ntp.site.local\nServerAddress=10.0.0.5\nPollIntervalUSec=2min8s\n'
+                 + 'LinkNTPServers=\nSystemNTPServers=ntp.site.local ntp2.site.local\n'
+                 + 'FallbackNTPServers=2.debian.pool.ntp.org\n';
   const CONF = '# comment\n[Time]\nNTP=ntp.site.local ntp2.site.local\nFallbackNTP=2.debian.pool.ntp.org\n';
 
   const probe = ({ conf = CONF, timesync = TIMESYNC, synced = 'yes', rtc = false } = {}) =>
@@ -552,11 +554,55 @@ describe('which time source the panel is actually on (2026-09-28)', () => {
     assert.deepEqual(c.configured, ['ntp.site.local', 'ntp2.site.local'], 'the config still reads');
   });
 
-  test('no timesyncd config at all (chrony/ntpd) still reports the server', () => {
+  test('the RUNTIME list wins over the config file - it sees drop-ins and DHCP', () => {
+    // systemd has already merged timesyncd.conf.d and resolved DHCP by the time
+    // it answers; the file has not. Reading the file alone would report a
+    // drop-in server as 'unknown'.
+    const c = probe({ conf: 'NTP=stale.from.file\n' });
+    assert.deepEqual(c.configured, ['ntp.site.local', 'ntp2.site.local']);
+    assert.equal(c.source, 'configured');
+  });
+
+  test('no config file at all still reports fully, because the runtime answered', () => {
     const c = probe({ conf: null });
+    assert.deepEqual(c.configured, ['ntp.site.local', 'ntp2.site.local']);
+    assert.equal(c.source, 'configured');
+  });
+
+  test('the file is the FALLBACK when the runtime cannot answer', () => {
+    // An older systemd without show-timesync. Reporting what was INTENDED still
+    // beats reporting nothing.
+    const c = probe({ timesync: null, conf: '[Time]\nNTP=a.example b.example\n' });
+    assert.deepEqual(c.configured, ['a.example', 'b.example']);
+    assert.equal(c.server, null, 'but it cannot know which one is in use');
+  });
+
+  test('neither source available reports empty rather than throwing', () => {
+    const c = probe({ timesync: null, conf: null });
     assert.deepEqual(c.configured, []);
-    assert.equal(c.server, 'ntp.site.local');
-    assert.equal(c.source, 'unknown', 'nothing to compare against');
+    assert.equal(c.source, null);
+  });
+
+  test('a DHCP-supplied server is named as such - it OVERRIDES the configured list', () => {
+    // The trap: option 42 is tried BEFORE `NTP=`, so a site DHCP server
+    // silently defeats the priority an engineer just typed in. Labelling it
+    // 'unknown' (the old behaviour) hid exactly the case worth knowing about.
+    const c = probe({
+      timesync: 'ServerName=192.168.1.1\nServerAddress=192.168.1.1\n'
+              + 'LinkNTPServers=192.168.1.1\nSystemNTPServers=ntp.site.local\n'
+              + 'FallbackNTPServers=2.debian.pool.ntp.org\n',
+    });
+    assert.equal(c.source, 'dhcp');
+    assert.deepEqual(c.dhcp, ['192.168.1.1']);
+    assert.deepEqual(c.configured, ['ntp.site.local'], 'which is being overridden');
+  });
+
+  test('DHCP is checked FIRST, since a server can be in two lists and DHCP wins', () => {
+    const c = probe({
+      timesync: 'ServerName=ntp.site.local\nLinkNTPServers=ntp.site.local\n'
+              + 'SystemNTPServers=ntp.site.local\n',
+    });
+    assert.equal(c.source, 'dhcp', 'the same name in both must resolve to what actually wins');
   });
 
   test('the collector never breaks the snapshot around it', () => {
@@ -627,5 +673,53 @@ describe('the time line on the Panel & Uplink tile (2026-09-28)', () => {
 
   test('off-Pi there is no time line at all, rather than a misleading one', () => {
     assert.equal(sum({ clock_synced: null, clock: null }).clock, null);
+  });
+});
+
+describe('three configured NTP servers - which one am I on? (2026-09-28)', () => {
+  const { summarizeSystemHealth } = require('../../src/cloud-gateway/pi-health');
+  const THREE = ['ntp1.site.local', 'ntp2.site.local', '10.0.0.9'];
+  const base = {
+    cpu_temp_c: 45, ram_available_mb: 5300, ram_total_mb: 7600,
+    disk: [{ path: '/', free_mb: 36600, total_mb: 58000, used_pct: 37 }],
+    uptime_sec: 147600, load: { avg1: 1, avg5: 1, avg15: 1, cpus: 4 }, network: null,
+  };
+  const sum = (clock, synced = true) => summarizeSystemHealth({ ...base, clock_synced: synced, clock });
+
+  test('the tile names the POSITION in the list, not just the server', () => {
+    // With three configured, "3/3" says the first two are not answering - the
+    // question an engineer actually has once a redundant list is in place.
+    const s = sum({ server: '10.0.0.9', source: 'configured', configured: THREE, dhcp: [], rtc: false });
+    assert.match(s.clock, /10\.0\.0\.9 \(configured 3\/3\)/);
+  });
+
+  test('falling through to the 2nd or 3rd does NOT warn', () => {
+    // A redundant list is *designed* to be fallen through. Warning here would
+    // fire on a correctly-working configuration, which is how banners get
+    // ignored. The position on the detail line is the right weight.
+    for (const server of THREE) {
+      assert.deepEqual(sum({ server, source: 'configured', configured: THREE, dhcp: [], rtc: false }).warnings, []);
+    }
+  });
+
+  test('a single configured server needs no position - it would always read 1/1', () => {
+    const s = sum({ server: 'only.example', source: 'configured', configured: ['only.example'], dhcp: [], rtc: false });
+    assert.match(s.clock, /only\.example \(configured\)/);
+  });
+
+  test('DHCP overriding all three IS warned about', () => {
+    const s = sum({ server: '192.168.1.1', source: 'dhcp', configured: THREE, dhcp: ['192.168.1.1'], rtc: false });
+    assert.ok(s.warnings.some((w) => /DHCP-supplied 192\.168\.1\.1/.test(w) && /overrides configured/.test(w)),
+      s.warnings.join(' | '));
+  });
+
+  test('DHCP with NOTHING configured does not warn - there is nothing to override', () => {
+    const s = sum({ server: '192.168.1.1', source: 'dhcp', configured: [], dhcp: ['192.168.1.1'], rtc: false });
+    assert.deepEqual(s.warnings, []);
+  });
+
+  test('all three unreachable names all three in the banner', () => {
+    const s = sum({ server: null, source: null, configured: THREE, dhcp: [], rtc: false }, false);
+    assert.ok(s.warnings.some((w) => THREE.every((t) => w.includes(t))), s.warnings.join(' | '));
   });
 });

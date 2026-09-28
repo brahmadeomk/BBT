@@ -8137,3 +8137,46 @@ probe does not read `chronyc tracking` yet.
 Deploy: `git pull` + **restart Node-RED** (`src/` changed) + **re-import the
 flow** (the tile gained a Time line) + the §13 host installs, which no pull
 carries.
+
+---
+
+## 2026-09-28 (second pass) — Read what systemd resolved, not what the file says
+
+The user configured **three** NTP servers on the panel. That prompted a second
+look at the probe written hours earlier, and it had a real hole.
+
+The first cut read `/etc/systemd/timesyncd.conf` to learn the intended list.
+But the `timedatectl show-timesync --all` call it *already made* carries the
+three lists systemd actually resolved — `SystemNTPServers`,
+`FallbackNTPServers` and **`LinkNTPServers`** — and those answer two questions
+the file cannot:
+
+- **drop-ins.** A `timesyncd.conf.d/*.conf` override is invisible to a read of
+  the main file, so a perfectly legitimate server would have reported `unknown`.
+- **DHCP option 42, which takes PRIORITY over the configured list.** A site that
+  hands out an NTP server over DHCP silently overrides the order an engineer
+  just typed in. The file read could not see it, so the probe called it
+  `unknown` — hiding the one case most worth knowing about, and the one where
+  the panel looks correctly configured while using something else entirely.
+
+`source: 'dhcp'` is now its own state, **checked first** because a server can
+appear in more than one list and DHCP is what actually wins. It warns naming
+what it overrode; with nothing configured it does not warn, since there is
+nothing being overridden. The conf-file read survives as the fallback for a
+systemd too old to expose the properties — reporting what was *intended* still
+beats reporting nothing.
+
+**One thing deliberately NOT warned about.** With three servers configured, the
+tile names the position in use (`configured 3/3` — the first two are not
+answering) but raises no warning. A redundant list exists precisely to be fallen
+through; warning there would fire on a correctly-working configuration, which is
+how banners get ignored. The position on the detail line is the right weight for
+it.
+
+A test asserting the old, weaker behaviour ("no config file → empty list") had
+to be rewritten rather than kept: with the runtime as the source of truth, a
+missing file no longer means an unknown list. The replacement pins the actual
+precedence — runtime wins, file is the fallback, neither available reports empty.
+
+Both mutations bite: ignoring `LinkNTPServers` fails 2, letting the file
+override the runtime fails 2.

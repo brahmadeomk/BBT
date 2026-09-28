@@ -589,6 +589,22 @@ it. Three parts, and two of them are configuration rather than code:
   timesyncd, and `NTPSynchronized` then reads `no` on a perfectly synced panel —
   the probe does not read chrony yet.
 
+  **Second pass, same day — the RUNTIME lists, not the file.** `show-timesync
+  --all` (the call already being made) exposes `SystemNTPServers`,
+  `FallbackNTPServers` and **`LinkNTPServers`**, which is what systemd actually
+  resolved: it includes `timesyncd.conf.d` drop-ins the file read misses, and
+  **DHCP option 42**, which the file cannot see at all. The trap that matters:
+  **DHCP-supplied servers are tried BEFORE `NTP=`**, so a site DHCP server
+  silently overrides the priority an engineer just typed in — and the first cut
+  reported that as `unknown`, hiding the one case worth knowing about. It is now
+  its own `source: 'dhcp'`, checked first (a server can appear in two lists, and
+  DHCP is what wins), with a banner naming what it overrode. The conf file stays
+  as a fallback for a systemd too old to answer. With more than one server
+  configured the tile names the **position** — `(configured 3/3)` means the first
+  two are not answering — but falling through is deliberately **not** warned: a
+  redundant list is designed to be fallen through, and warning on a
+  correctly-working configuration is how banners get ignored.
+
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a
 slave (`joints[].channel`; drafts predating the column default to 1).

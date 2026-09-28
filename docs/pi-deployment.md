@@ -1255,6 +1255,21 @@ journalctl -u busduct-rtc-sync -n 20 --no-pager
 looks identical to one synced from the site server until you ask — and the first
 one depends on internet reachability that nothing else on the panel depends on.
 
+**With more than one server configured, check what systemd actually parsed** —
+they go on **one line, space-separated**, and are tried **in order**, one at a
+time (timesyncd moves to the next only after the current fails):
+
+```bash
+timedatectl show-timesync --all | grep -E 'LinkNTPServers|SystemNTPServers|FallbackNTPServers'
+systemd-analyze cat-config systemd/timesyncd.conf     # effective config incl. drop-ins
+```
+
+**A non-empty `LinkNTPServers` means DHCP is deciding, not your file.** Option 42
+servers are tried *before* `NTP=`, so a site DHCP server silently overrides the
+order you set. The panel names that state rather than hiding it — the banner
+reads `Time from DHCP-supplied 192.168.1.1 - overrides configured …`. To stop it,
+either remove NTP from the DHCP scope or configure the interface not to accept it.
+
 The HMI reports the same thing, so this is answerable from the front of the
 cabinet: **Diagnostics → Panel & Uplink** now carries a **Time** line reading
 `synced · ntp.site.local (configured) · RTC fitted`, and warns in two distinct

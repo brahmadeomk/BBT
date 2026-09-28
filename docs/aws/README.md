@@ -682,7 +682,8 @@ does — device_health covers the sensors, this covers the Pi and its uplink:
     "clock_synced":true, "process_rss_mb":186,
     "clock": { "synced":true, "server":"ntp.site.local", "address":"10.0.0.5",
                "source":"configured",          // configured | fallback | unknown
-               "configured":["ntp.site.local"], "rtc":false },
+               "configured":["ntp1.site.local","ntp2.site.local","10.0.0.9"],
+               "dhcp":[], "rtc":false },   // source "dhcp" = option 42 overrode `configured`
     "network": {
       "interface":"wlan0", "type":"wifi",           // wifi | ethernet | cellular | unknown
       "wifi": { "ssid":"Plant Floor 2", "bssid":"dc:a6:32:11:22:33",

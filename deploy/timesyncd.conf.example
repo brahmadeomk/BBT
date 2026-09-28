@@ -39,14 +39,33 @@
 # tile names the server in use and says "fallback" when the site source went
 # unanswered, so this is visible from the front of the cabinet.
 #
-# DHCP: where the network manager forwards DHCP option 42, those servers are
-# tried too. If `ServerName` above is not one you recognise, that is where it
-# came from. Confirm before assuming this file is being honoured.
+# ⚠ DHCP TAKES PRIORITY OVER THIS FILE. Where the network manager forwards
+# DHCP option 42, those servers land in `LinkNTPServers` and are tried BEFORE
+# anything below — so a site DHCP server silently overrides the order you set
+# here. The panel names this state explicitly rather than hiding it:
+#
+#   timedatectl show-timesync --all | grep -E 'LinkNTPServers|SystemNTPServers'
+#
+# A non-empty `LinkNTPServers` means this file is not deciding. The HMI says so
+# too ("Time from DHCP-supplied … - overrides configured …").
+#
+# MULTIPLE SERVERS GO ON ONE LINE, space-separated. They are tried IN ORDER,
+# one at a time — timesyncd moves to the next only after the current one fails,
+# so the order is a real preference, not a pool to spread across. Verify what
+# systemd actually parsed, which is not necessarily what you typed:
+#
+#   timedatectl show-timesync --all | grep SystemNTPServers
+#   systemd-analyze cat-config systemd/timesyncd.conf     # incl. any drop-ins
+#
+# The panel's Time line shows the POSITION in use — `(configured 3/3)` means the
+# first two are not answering. That is deliberately not a warning: a redundant
+# list is meant to be fallen through.
 
 [Time]
-# The site's NTP server(s), highest priority, space-separated.
+# The site's NTP server(s), highest priority, space-separated, tried IN ORDER.
 # REPLACE THIS. Leaving it unset means every panel depends on the public pool,
 # which is the failure this file was written for.
+#   e.g.  NTP=ntp1.site.local ntp2.site.local 10.0.0.9
 NTP=
 
 # Public pool, used only when nothing in NTP= answered. `2.debian.pool.ntp.org`

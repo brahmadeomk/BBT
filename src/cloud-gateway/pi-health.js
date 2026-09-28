@@ -547,8 +547,9 @@ function collectClock({ fs, execFileSync, syncedBit }) {
     synced: syncedBit,
     server: null,
     address: null,
-    source: null,      // 'configured' | 'fallback' | 'unknown'
+    source: null,      // 'dhcp' | 'configured' | 'fallback' | 'unknown'
     configured: [],
+    dhcp: [],
     rtc: false,
   };
 
@@ -561,22 +562,30 @@ function collectClock({ fs, execFileSync, syncedBit }) {
     /* fs without existsSync (injected test double) */
   }
 
-  // The site's intended priority list. Read from the main config only: a
-  // drop-in under timesyncd.conf.d would not be seen, which is why `source`
-  // reports 'unknown' rather than guessing when the server in use matches
-  // neither list.
+  /*
+   * PREFER WHAT SYSTEMD ACTUALLY PARSED over what the config file says
+   * (2026-09-28, second pass). `show-timesync --all` exposes the three resolved
+   * lists, and they answer questions the file cannot:
+   *
+   *   LinkNTPServers      DHCP-supplied (option 42), per interface.
+   *   SystemNTPServers    the `NTP=` list, INCLUDING timesyncd.conf.d drop-ins.
+   *   FallbackNTPServers  the `FallbackNTP=` list.
+   *
+   * **DHCP-supplied servers are tried BEFORE the configured list.** A site that
+   * hands out an NTP server over DHCP silently overrides the priority an
+   * engineer just typed into timesyncd.conf, and reading the file alone would
+   * report that as 'unknown' - or, worse, look correct while the panel used
+   * something else entirely. That is a distinct, nameable state, so it gets its
+   * own `source`.
+   *
+   * The file read stays as a fallback for a systemd too old to expose these
+   * (the property set predates Bookworm, but the deployed fleet is not
+   * guaranteed uniform), and because a panel that cannot run timedatectl at all
+   * can still report what was INTENDED.
+   */
   let fallback = [];
-  try {
-    const conf = fs.readFileSync('/etc/systemd/timesyncd.conf', 'utf8');
-    for (const raw of conf.split('\n')) {
-      const line = raw.trim();
-      if (line.startsWith('#') || line.startsWith(';')) continue;
-      if (line.startsWith('NTP=')) clock.configured = parseServerList(line.slice(4));
-      else if (line.startsWith('FallbackNTP=')) fallback = parseServerList(line.slice(12));
-    }
-  } catch {
-    /* no timesyncd config - chrony/ntpd, or not systemd */
-  }
+  let link = [];
+  let fromRuntime = false;
 
   try {
     const out = execFileSync('timedatectl', ['show-timesync', '--all'], {
@@ -588,15 +597,42 @@ function collectClock({ fs, execFileSync, syncedBit }) {
       const line = raw.trim();
       if (line.startsWith('ServerName=')) clock.server = line.slice(11) || null;
       else if (line.startsWith('ServerAddress=')) clock.address = line.slice(14) || null;
+      else if (line.startsWith('SystemNTPServers=')) {
+        clock.configured = parseServerList(line.slice(17));
+        fromRuntime = true;
+      } else if (line.startsWith('FallbackNTPServers=')) fallback = parseServerList(line.slice(19));
+      else if (line.startsWith('LinkNTPServers=')) link = parseServerList(line.slice(15));
     }
   } catch {
     /* systemd too old for show-timesync, or timesyncd not in use */
   }
 
+  // Only when the runtime could not tell us. Note this misses drop-ins under
+  // timesyncd.conf.d and cannot see DHCP at all - which is exactly why it is
+  // the fallback and not the source of truth.
+  if (!fromRuntime) {
+    try {
+      const conf = fs.readFileSync('/etc/systemd/timesyncd.conf', 'utf8');
+      for (const raw of conf.split('\n')) {
+        const line = raw.trim();
+        if (line.startsWith('#') || line.startsWith(';')) continue;
+        if (line.startsWith('NTP=')) clock.configured = parseServerList(line.slice(4));
+        else if (line.startsWith('FallbackNTP=')) fallback = parseServerList(line.slice(12));
+      }
+    } catch {
+      /* no timesyncd config - chrony/ntpd, or not systemd */
+    }
+  }
+
+  clock.dhcp = link;
+
   if (clock.server) {
-    if (clock.configured.includes(clock.server)) clock.source = 'configured';
+    // Order matters: a server can appear in more than one list, and DHCP is
+    // what actually wins, so it is checked first.
+    if (link.includes(clock.server)) clock.source = 'dhcp';
+    else if (clock.configured.includes(clock.server)) clock.source = 'configured';
     else if (fallback.includes(clock.server)) clock.source = 'fallback';
-    else clock.source = 'unknown';  // DHCP-supplied, or a drop-in we did not read
+    else clock.source = 'unknown';
   }
 
   return clock;
@@ -610,8 +646,13 @@ function collectClock({ fs, execFileSync, syncedBit }) {
 function describeClock(h) {
   const clk = h.clock || {};
   if (h.clock_synced == null && !clk.server) return null;   // off-Pi / no systemd
+  // Name the position in the priority list, not just the server: with three
+  // configured, "which one am I on?" is the question being asked.
+  const rank = clk.source === 'configured' && clk.configured && clk.configured.length > 1
+    ? `configured ${clk.configured.indexOf(clk.server) + 1}/${clk.configured.length}`
+    : clk.source;
   const where = clk.server
-    ? `${clk.server}${clk.source && clk.source !== 'unknown' ? ` (${clk.source})` : ''}`
+    ? `${clk.server}${rank && rank !== 'unknown' ? ` (${rank})` : ''}`
     : 'no server';
   const rtc = clk.rtc ? 'RTC fitted' : 'no RTC';
   return h.clock_synced === true
@@ -647,6 +688,12 @@ function summarizeSystemHealth(health, nowIso = new Date().toISOString()) {
     warnings.push(target
       ? `Clock not synchronised - no reply from ${target}`
       : 'Clock not synchronised - timestamps unreliable');
+  } else if (h.clock_synced === true && clk.source === 'dhcp' && clk.configured && clk.configured.length) {
+    // The trap: DHCP option 42 is tried BEFORE the configured list, so a site
+    // DHCP server silently overrides the priority an engineer just typed in.
+    // The time may well be fine - but it is not coming from where the panel was
+    // told to get it, and nothing else would ever say so.
+    warnings.push(`Time from DHCP-supplied ${clk.server} - overrides configured ${clk.configured.join(', ')}`);
   } else if (h.clock_synced === true && clk.source === 'fallback' && clk.configured && clk.configured.length) {
     // Synced, so the time is RIGHT - but from the public pool, not the site
     // server that was configured as first priority. The panel's time now
