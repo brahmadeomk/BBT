@@ -605,6 +605,46 @@ it. Three parts, and two of them are configuration rather than code:
   redundant list is designed to be fallen through, and warning on a
   correctly-working configuration is how banners get ignored.
 
+**CPU audit after the second bus was connected (user request 2026-10-08).** The
+per-message optimisations of 2026-09-07/09 were done when only bus1 was wired.
+Re-checked against both paths by tracing the wires from each `serial in`:
+
+- **`readDomainCached` covers bus2 for free** — both segments converge on the
+  *same* `Scale Nano Reading` → `Blacklist Engine` → `ProcessLogic` →
+  `Alarm Manager` → `Diag Reading Cache` chain, so there is nothing per-bus to
+  duplicate. The four remaining uncached `readDomain` callers are all boot-once
+  or slow-tick. The `flows-integrity` guard still holds.
+- **`Tag Bus2` was writing flow context on EVERY bus2 frame**
+  (`flow.set('bus2_last_frame_ms', …)`) — the exact rule the `Diag Reading Cache`
+  node states one tab over: `contextStorage.default` is localfilesystem, so a
+  per-frame write marks the context dirty and has the whole file rewritten at
+  every flush, for ever. Bus1 never hit it because its liveness lives inside a
+  `trigger` node, so the asymmetry arrived with bus2 and was invisible.
+  Now **`src/config-service/bus-liveness.js`**, a module singleton keyed by bus
+  (the fourth time module scope has been the right answer here), exposed as
+  `busductConfigService.busLiveness`. `silentForMs` returns **null** for "never
+  seen", deliberately distinct from 0 — at boot the right move is to resend, and
+  a 0 would read as "heard from just now". The **tag itself is guarded
+  separately and set last**: an untagged frame decodes against the wrong bus,
+  while a missed stamp only costs an unnecessary resend.
+- **Three enabled debug nodes sat on the frame stream** — `debug 4` (both `json`
+  nodes), `debug 29` (bus1's silence trigger) and `debug 3` (**both** COMM
+  watchdogs). A debug node serialises its message whether or not an editor is
+  open, so two of those cost doubled when bus2 came up. Disabled, and pinned.
+- **R10 and R16 are strictly PER BUS** (both loop `for (const [busId,
+  busSlaves] of slavesByBus)`), so nothing validates the **combined** frame rate
+  — which is what sets the load on the one thread that runs every function node.
+  **`src/config-service/bus-load.js`** + `tools/bus-load.js` report it, reusing
+  R10's own `normalFrameMs`/`stragglerMs` so the two models cannot drift.
+  The trap it makes visible: a segment at a low `inter_frame_ms` sweeps quicker
+  and so shows **more** R10 headroom while costing far more CPU — 44+44 at
+  250/20 ms reads 57 %/91 % headroom, both passing, at **20.1 frames/s** against
+  6.9 if both ran 250 ms. A combined-rate **rule** (R18) is deliberately NOT
+  added: new edge rules go to the design chat first.
+- **Splitting across segments does not reduce CPU**, as the 2026-09-09 entry
+  predicted: it halves the *sweep time* (R10 headroom) and adds a second stream
+  of identical work. The tool asserts this directly.
+
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a
 slave (`joints[].channel`; drafts predating the column default to 1).

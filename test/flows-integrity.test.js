@@ -655,6 +655,45 @@ describe('table headers stay pinned while scrolling (2026-09-01)', () => {
     assert.match(fmt, /\.data-stale\s*\{[^}]*color:/, 'the class must actually be styled');
   });
 
+  test('no per-FRAME node writes to flow/global context (2026-10-08)', () => {
+    // `Tag Bus2` ran `flow.set('bus2_last_frame_ms', Date.now())` on every bus2
+    // frame. `contextStorage.default` on these panels is localfilesystem, so a
+    // per-frame write marks the flow context dirty and has the whole file
+    // rewritten at every flush, for ever - the rule the Diag Reading Cache node
+    // states in its own comment. Bus1 never hit it because its liveness lives
+    // inside a `trigger` node, so the asymmetry arrived with the second bus and
+    // was invisible until someone went looking.
+    const flows = JSON.parse(fs.readFileSync(FLOWS_PATH, 'utf8'));
+    const byId = new Map(flows.map((n) => [n.id, n]));
+    for (const name of ['Tag Bus2']) {
+      const n = flows.find((x) => x.name === name);
+      assert.ok(n, `${name} must exist`);
+      assert.ok(!/flow\.set\(/.test(n.func), `${name} must not write flow context per frame`);
+      assert.match(n.func, /busLiveness\.noteFrame/, `${name} must use the module singleton`);
+      assert.match(n.func, /msg\.bus_id = 'bus2'/,
+        'and the TAG must survive - an untagged frame decodes against the wrong bus');
+    }
+    assert.ok(byId.get('b25dac57e0f10008'), 'Bus2 Silence Watchdog must exist');
+    assert.match(byId.get('b25dac57e0f10008').func, /busLiveness\.silentForMs/,
+      'the watchdog must read the same singleton it is stamped into');
+  });
+
+  test('the highest-rate debug nodes stay disabled (2026-10-08)', () => {
+    // Each enabled debug node serialises its message per message, whether or
+    // not an editor is open. These three sit directly on the frame stream and
+    // two of them are fed by BOTH buses, so the cost doubled when bus2 came up.
+    const flows = JSON.parse(fs.readFileSync(FLOWS_PATH, 'utf8'));
+    for (const [id, why] of [
+      ['be863be67a0a4da3', 'fed by both json nodes - once per frame per bus'],
+      ['47427ea736dad602', "bus1's silence trigger - once per frame"],
+      ['eb9e371934dbdbaf', 'fed by BOTH COMM watchdogs - twice per frame'],
+    ]) {
+      const n = flows.find((x) => x.id === id);
+      assert.ok(n, `${id} must exist`);
+      assert.equal(n.active, false, `${id} (${why}) must stay disabled`);
+    }
+  });
+
   test('a pinned header needs a bounded scroll container to move within', () => {
     // The panels carry overflow-x:auto, which per CSS makes them scroll
     // containers on BOTH axes - so without a max-height the sticky header binds

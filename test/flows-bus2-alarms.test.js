@@ -91,9 +91,13 @@ describe('flows_BBT.json — bus2 alarm generation', () => {
     // A Node-RED `trigger` fires once and then needs an input to re-arm — and
     // its input is the very frame stream that has gone quiet, so a Nano that
     // missed the single resend would stay dark forever.
+    //
+    // The stamp moved OUT of flow context on 2026-10-08 (a per-frame write to
+    // an SD-backed store); the property this test guards is unchanged — a stamp
+    // exists and a repeating check reads it.
     const watchdog = one('Bus2 Silence Watchdog');
-    assert.match(one('Tag Bus2').func, /flow\.set\('bus2_last_frame_ms'/);
-    assert.match(watchdog.func, /flow\.get\('bus2_last_frame_ms'\)/);
+    assert.match(one('Tag Bus2').func, /busLiveness\.noteFrame\('bus2'\)/);
+    assert.match(watchdog.func, /busLiveness\.silentForMs\('bus2'/);
     const tick = nodes.find((n) => n.type === 'inject' && n.wires[0]?.includes(watchdog.id));
     assert.ok(tick, 'a periodic inject drives the watchdog');
     assert.ok(Number(tick.repeat) > 0, 'and it repeats');

@@ -8180,3 +8180,112 @@ precedence — runtime wins, file is the fallback, neither available reports emp
 
 Both mutations bite: ignoring `LinkNTPServers` fails 2, letting the file
 override the runtime fails 2.
+
+---
+
+## 2026-10-08 — Do the CPU optimisations cover the second bus?
+
+Asked after bus2 was connected to a panel whose per-message costs had been tuned
+while only bus1 was wired, and whose load now reads 5.23 on 4 cores.
+
+Answered by tracing the wires out of each `serial in` rather than reading the
+flow's layout, because the two entry points converge and the question is exactly
+where.
+
+### The expensive optimisation needed nothing
+
+Both segments feed the **same** `Scale Nano Reading` → `Blacklist Engine` →
+`ProcessLogic` → `Alarm Manager` → `Diag Reading Cache` chain. `readDomainCached`
+— the fix that cut 1.98 MB/s of page-cache reads to ~70 KB/s — therefore covers
+bus2 with no per-bus work at all. The four `readDomain` callers that remain
+uncached are boot-once or slow-tick and correctly so. The `flows-integrity`
+guard that catches a regression to the uncached form still holds.
+
+### One asymmetry, and it was the rule written one tab over
+
+`Tag Bus2` ran `flow.set('bus2_last_frame_ms', Date.now())` on **every bus2
+frame**. The `Diag Reading Cache` node states the rule in its own comment:
+
+> "A context store is chosen by `contextStorage.default`, which applies to node,
+> flow AND global scope alike, and on these panels that default is
+> localfilesystem — so `flow.set(...)` here would put an SD write on every
+> reading."
+
+Bus1 never hit it: its liveness lives inside a `trigger` node, which keeps its
+own state. So the violation could only arrive with the second segment, and
+nothing would surface it — the store caches, so the CPU cost is small and the
+real price is the flow-context file being rewritten at every flush, for ever.
+
+Now `src/config-service/bus-liveness.js`, a module singleton **keyed by bus** so
+a third segment needs no third copy. Module scope is the fourth time this
+project has landed on that answer (blacklist tracker, BMS service, diagnostics
+reading cache) and it is right for a further reason here: liveness is a claim
+about *now*, and a value surviving a restart would assert the bus was alive
+during a period when nothing was polling it.
+
+Two details worth keeping:
+
+- **`silentForMs` returns `null` for "never seen", not 0.** The same
+  sentinel-collision the Diagnostics UI-presence gate hit when it used 0 for
+  "never opened". At boot the right move is to resend; a 0 reads as "heard from
+  just now".
+- **The tag is guarded separately and set last.** An untagged frame is decoded
+  against the wrong bus; a missed stamp only costs an unnecessary resend. The
+  two failures are not the same size, so they do not share a guard.
+
+### Three debug nodes on the frame stream, two of them fed by both buses
+
+`debug 4` (both `json` nodes), `debug 29` (bus1's silence trigger) and `debug 3`
+(**both** COMM watchdogs). A debug node serialises its message per message
+whether or not an editor is open, so connecting bus2 doubled two of those.
+Disabled and pinned by id — pure waste, no behaviour change.
+
+### The gap: R10 and R16 are per-bus, CPU is not
+
+Both rules loop `for (const [busId, busSlaves] of slavesByBus)`. R10 asks whether
+a segment's sweep fits its own poll interval; R16 asks whether it is
+electrically overloaded. **Neither asks how many frames per second arrive in
+total**, which is what loads the single thread that runs every function node.
+
+`src/config-service/bus-load.js` + `tools/bus-load.js` report it, reusing R10's
+own `normalFrameMs`/`stragglerMs` — a second, subtly different model of frame
+cost would be worse than none.
+
+The trap it makes visible, measured on a 44+44 split:
+
+| | inter_frame_ms | sweep | frames/s | R10 |
+|---|---|---|---|---|
+| bus1 | 250 | 12756 ms | 3.45 | ok, 57 % headroom |
+| bus2 | **20** | 2636 ms | **16.69** | ok, **91 % headroom** |
+| | | | **20.14 combined** | both pass |
+
+**The expensive segment is the one that looks healthiest by every validated
+rule**, because sweeping faster is what R10 rewards. Against 6.9 frames/s if
+both ran at 250 ms, that is 2.9× the panel's work with nothing warning.
+
+And splitting a panel across two segments **does not reduce CPU** — it halves
+the sweep time and adds a second stream of identical work, exactly as the
+2026-09-09 entry predicted ("two segments at 3.7 frames/s each is 7.4 frames/s
+of work"). That is now an assertion, not a note.
+
+A combined-rate **rule** (R18) is deliberately not added: new edge rules go to
+the design chat first.
+
+### Two things the tool got wrong before it was trusted
+
+1. It reported `readDomain`'s result without saying which document it was. The
+   store silently falls back to the last-known-good snapshot, and the first run
+   printed LKG numbers as though they were the applied config. It now names the
+   source and banners the fallback — but only for `last-known-good`, because the
+   healthy value is `current` and a banner on a good read is how banners get
+   ignored.
+2. "No cfg/modbus document" was printed for a document that existed and failed
+   validation, which sends an engineer hunting a missing file instead of a
+   failing rule. The two cases now read differently, and the invalid one prints
+   the command that names the rule.
+
+Deploy: `git pull` + **restart Node-RED** (`src/` changed) + **re-import the
+flow**. Then `node tools/bus-load.js` on the panel before touching
+`inter_frame_ms` — and note that `poll_interval_s`, what the UI shows and R10
+validates, never reaches the Nano: `compileNanoJob` emits
+`comm = [inter_frame_ms x 1000, baud, timeout_ms]`.

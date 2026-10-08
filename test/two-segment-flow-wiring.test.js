@@ -101,9 +101,11 @@ describe('two-segment RS-485 flow wiring', () => {
     assert.notEqual(t1[0].id, bus2Wd.id, 'the segments must not share a watchdog');
 
     // driven by a repeating tick against a stamp the tag writes, not by the
-    // frame stream itself
-    assert.match(tag.func, /flow\.set\('bus2_last_frame_ms'/);
-    assert.match(bus2Wd.func, /flow\.get\('bus2_last_frame_ms'\)/);
+    // frame stream itself. The stamp lives in a MODULE SINGLETON since
+    // 2026-10-08 — it used to be `flow.set` on every bus2 frame, which put the
+    // SD-backed flow context on the per-frame write path.
+    assert.match(tag.func, /busLiveness\.noteFrame\('bus2'\)/);
+    assert.match(bus2Wd.func, /busLiveness\.silentForMs\('bus2'/);
     const tick = nodes.find((n) => n.type === 'inject' && (n.wires[0] || []).includes(bus2Wd.id));
     assert.ok(tick && Number(tick.repeat) > 0, 'a repeating inject drives it');
 
