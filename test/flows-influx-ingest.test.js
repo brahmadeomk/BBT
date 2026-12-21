@@ -33,12 +33,37 @@ const src = (id) => {
   return n.func;
 };
 
+/**
+ * A Node-RED-shaped context. It must resolve BRACKET PATHS - `sensorData[20][0]`,
+ * `sensorRorCh[20][3]` - because both nodes address context that way and a flat
+ * string-key fake would make them silently read undefined and pass for the wrong
+ * reason. (It did, on the first run of these tests.)
+ */
 function harness() {
   const store = {};
-  const ctx = { set: (k, v) => { store[k] = v; }, get: (k) => store[k] };
+  const path = (k) => k.match(/^(\w+)\[([^\]]+)\](?:\[([^\]]+)\])?$/);
+  const ctx = {
+    set: (k, v) => {
+      const m = path(k);
+      if (!m) { store[k] = v; return; }
+      const [, root, a, b] = m;
+      const r = (store[root] = store[root] || {});
+      if (b === undefined) { r[a] = v; return; }
+      const lvl = (r[a] = (typeof r[a] === 'object' && r[a] !== null) ? r[a] : {});
+      lvl[b] = v;
+    },
+    get: (k) => {
+      const m = path(k);
+      if (!m) return store[k];
+      const [, root, a, b] = m;
+      const r = store[root];
+      if (!r) return undefined;
+      return b === undefined ? r[a] : (r[a] && typeof r[a] === 'object' ? r[a][b] : undefined);
+    },
+  };
   const node = { warn() {}, status() {} };
   return {
-    store,
+    store, ctx,
     relay: (payload) => new Function('msg', 'global', 'node', src(RELAY))({ payload }, ctx, node),
     ingest: () => new Function('global', 'node', src(INGEST))(ctx, node),
   };
@@ -67,7 +92,7 @@ describe('the RoR/dT relay survives a dead ambient (2026-12-21)', () => {
     // the line below it, so a dead ambient silently took RoR down with it.
     const h = harness();
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 47.39, deltaT: null });
-    assert.equal(h.store['sensorRor[14]'], 47.39);
+    assert.equal(h.ctx.get('sensorRorCh[14][1]'), 47.39);
   });
 
   test('writes dT as NULL rather than leaving a stale value in place', () => {
@@ -75,22 +100,22 @@ describe('the RoR/dT relay survives a dead ambient (2026-12-21)', () => {
     // A stale number that looks live is worse than no number.
     const h = harness();
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 1.2, deltaT: { raw: 9.9, ema: 9.8 } });
-    assert.equal(h.store['sensordT[14]'], 9.8);
+    assert.equal(h.ctx.get('sensordTCh[14][1]'), 9.8);
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 1.3, deltaT: null });
-    assert.equal(h.store['sensordT[14]'], null, 'must be cleared, not left at 9.8');
+    assert.equal(h.ctx.get('sensordTCh[14][1]'), null, 'must be cleared, not left at 9.8');
   });
 
   test('a healthy message is unchanged', () => {
     const h = harness();
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 1.25, deltaT: { raw: 4.1, ema: 3.9 } });
-    assert.equal(h.store['sensorRor[14]'], 1.25);
-    assert.equal(h.store['sensordT[14]'], 3.9);
+    assert.equal(h.ctx.get('sensorRorCh[14][1]'), 1.25);
+    assert.equal(h.ctx.get('sensordTCh[14][1]'), 3.9);
   });
 
   test('a message with no joint_id is ignored', () => {
     const h = harness();
     assert.doesNotThrow(() => h.relay({ slaveID: 14, ror: 1 }));
-    assert.equal(h.store['sensorRor[14]'], undefined);
+    assert.equal(h.ctx.get('sensorRorCh[14][1]'), undefined);
   });
 });
 
@@ -104,7 +129,7 @@ describe('the ingest never fabricates a zero (2026-12-21)', () => {
 
   test('null is rejected too - isNaN(null) is false, which is how it got through', () => {
     const h = commission(harness());
-    h.store['sensorData[14][3]'] = null;
+    h.ctx.set('sensorData[14][3]', null);
     assert.deepEqual(points(h), []);
   });
 
@@ -112,7 +137,7 @@ describe('the ingest never fabricates a zero (2026-12-21)', () => {
     // Dropping the whole point would lose a real reading just because the
     // ambient is down. The panel is in exactly this state.
     const h = commission(harness());
-    h.store['sensorData[14][3]'] = 28.4;
+    h.ctx.set('sensorData[14][3]', 28.4);
     const [fields, tags] = points(h)[0].payload;
     assert.deepEqual(fields, { value: 28.4 }, 'RoR and dT omitted, not zeroed');
     assert.deepEqual(tags, { type: 'J14', zone: 'Zone1', zone_id: 'z1' });
@@ -122,14 +147,14 @@ describe('the ingest never fabricates a zero (2026-12-21)', () => {
     // End to end: the state this panel has been in since 18/12.
     const h = commission(harness());
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 47.39, deltaT: null });
-    h.store['sensorData[14][3]'] = 28.4;
+    h.ctx.set('sensorData[14][3]', 28.4);
     assert.deepEqual(points(h)[0].payload[0], { value: 28.4, RoR: 47.39 });
   });
 
   test('everything healthy -> all three fields', () => {
     const h = commission(harness());
     h.relay({ joint_id: 'J14', slaveID: 14, ror: 1.25, deltaT: { raw: 4.1, ema: 3.9 } });
-    h.store['sensorData[14][3]'] = 31.2;
+    h.ctx.set('sensorData[14][3]', 31.2);
     assert.deepEqual(points(h)[0].payload[0], { value: 31.2, RoR: 1.25, dT: 3.9 });
   });
 
@@ -139,7 +164,7 @@ describe('the ingest never fabricates a zero (2026-12-21)', () => {
     // question (ambient-resolver.js has one, the joint path does not) and this
     // change deliberately does not decide it.
     const h = commission(harness());
-    h.store['sensorData[14][3]'] = 0;
+    h.ctx.set('sensorData[14][3]', 0);
     assert.equal(points(h)[0].payload[0].value, 0);
   });
 
@@ -147,6 +172,96 @@ describe('the ingest never fabricates a zero (2026-12-21)', () => {
     const code = src(INGEST).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
     assert.ok(!/validateValue/.test(code),
       'validateValue turned undefined AND null into 0 - it must not come back');
+  });
+});
+
+describe('a multi-channel module is keyed by (unit, channel) (2026-12-21)', () => {
+  /*
+   * `jointMap[j.slaveID] = j` OVERWRITES. A 4-channel module carrying four
+   * joints collapsed to one map entry, so all four legacy rows were attributed
+   * to whichever joint was last - four different temperatures charted under one
+   * joint_id, three joints absent, and one shared RoR because `sensorRor[]` was
+   * keyed by slaveID too.
+   */
+  function fourChannelUnit() {
+    const h = harness();
+    h.store.slaveLength = 4;
+    [0, 1, 2, 3].forEach((k) => { h.store['sID' + k] = 20; h.store['sregisterAddress' + k] = k * 2; });
+    h.store.joint_master_zone_A = [1, 2, 3, 4].map((ch) => ({
+      slaveID: 20, channel: ch, joint_id: 'J' + (13 + ch), zone_name: 'Zone1', zone_id: 'z1',
+    }));
+    return h;
+  }
+  const feed = (h, ch, addr, temp, ror) => {
+    h.ctx.set('sensorData[20][' + addr + ']', temp);
+    h.relay({ joint_id: 'J' + (13 + ch), slaveID: 20, channel: ch, ror, deltaT: { raw: 9, ema: 8.5 } });
+  };
+
+  test('every channel reaches its OWN joint, with its OWN RoR', () => {
+    const h = fourChannelUnit();
+    [[1, 0, 28.1, 47.39], [2, 2, 29.4, 46.96], [3, 4, 30.2, 47.27], [4, 6, 31.8, 47.73]]
+      .forEach(([ch, addr, t, r]) => feed(h, ch, addr, t, r));
+    const pts = points(h);
+    assert.equal(pts.length, 4);
+    assert.deepEqual(pts.map((p) => p.payload[1].type), ['J14', 'J15', 'J16', 'J17']);
+    assert.deepEqual(pts.map((p) => p.payload[0].value), [28.1, 29.4, 30.2, 31.8]);
+    assert.deepEqual(pts.map((p) => p.payload[0].RoR), [47.39, 46.96, 47.27, 47.73],
+      'one shared RoR across the unit was the bug');
+  });
+
+  test('the relay keeps the channels apart instead of overwriting', () => {
+    const h = harness();
+    h.relay({ joint_id: 'J14', slaveID: 20, channel: 1, ror: 1.1, deltaT: { raw: 2, ema: 2 } });
+    h.relay({ joint_id: 'J17', slaveID: 20, channel: 4, ror: 9.9, deltaT: { raw: 3, ema: 3 } });
+    assert.equal(h.ctx.get('sensorRorCh[20][1]'), 1.1);
+    assert.equal(h.ctx.get('sensorRorCh[20][4]'), 9.9, 'channel 4 must not clobber channel 1');
+  });
+
+  test('a commissioned channel with NO joint does not shift the ones after it', () => {
+    // The channel number comes from counting rows per unit, so a row that is
+    // skipped must still consume its number - otherwise channel 3 silently
+    // becomes channel 2 and charts under the wrong joint.
+    const h = fourChannelUnit();
+    h.store.joint_master_zone_A = [
+      { slaveID: 20, channel: 1, joint_id: 'J14', zone_name: 'Zone1', zone_id: 'z1' },
+      { slaveID: 20, channel: 4, joint_id: 'J17', zone_name: 'Zone1', zone_id: 'z1' },
+    ];
+    [[1, 0, 28.1, 1.1], [2, 2, 29.4, 2.2], [3, 4, 30.2, 3.3], [4, 6, 31.8, 4.4]]
+      .forEach(([ch, addr, t, r]) => feed(h, ch, addr, t, r));
+    const pts = points(h);
+    assert.deepEqual(pts.map((p) => p.payload[1].type), ['J14', 'J17']);
+    assert.equal(pts[1].payload[0].value, 31.8, 'J17 must get channel 4, not channel 2');
+    assert.equal(pts[1].payload[0].RoR, 4.4);
+  });
+
+  test('a single-channel panel behaves exactly as before', () => {
+    // The overwhelming majority of commissioned units. This must not regress.
+    const h = commission(harness());
+    h.relay({ joint_id: 'J14', slaveID: 14, channel: 1, ror: 1.25, deltaT: { raw: 4.1, ema: 3.9 } });
+    h.ctx.set('sensorData[14][3]', 31.2);
+    assert.deepEqual(points(h)[0].payload[0], { value: 31.2, RoR: 1.25, dT: 3.9 });
+  });
+
+  test('a draft row written before the Ch column is read as channel 1', () => {
+    // `buildLegacyDrafts` writes `channel` now, but a panel commissioned before
+    // the column existed has rows without it. Defaulting to 1 keeps every
+    // single-channel panel working untouched.
+    const h = harness();
+    h.store.slaveLength = 1;
+    h.store.sID0 = 14; h.store.sregisterAddress0 = 3;
+    h.store.joint_master_zone_A = [{ slaveID: 14, joint_id: 'J14', zone_name: 'Zone1', zone_id: 'z1' }];
+    h.relay({ joint_id: 'J14', slaveID: 14, ror: 2.5, deltaT: null });   // no channel either
+    h.ctx.set('sensorData[14][3]', 27.0);
+    assert.deepEqual(points(h)[0].payload[0], { value: 27.0, RoR: 2.5 });
+  });
+
+  test('the slaveID-only keys are gone from the code', () => {
+    const code = (id) => src(id).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    for (const id of [RELAY, INGEST]) {
+      assert.ok(!/sensorRor\[/.test(code(id)) && !/sensordT\[/.test(code(id)),
+        'the old per-slave globals must not come back');
+    }
+    assert.ok(!/jointMap\[sID\]/.test(code(INGEST)), 'the overwriting lookup must not come back');
   });
 });
 

@@ -690,10 +690,34 @@ consumer**. Harmless — ambient still reaches Grafana through the legacy
 its own ambient state, not from that tap. The **joint** tap still feeds Cloud
 Gateway and BMS.
 
-**Known, not fixed:** `sensorRor[]`/`sensordT[]` are keyed by **slaveID**, and
-`jointMap[j.slaveID] = j` overwrites, so a multi-channel module cannot be
-represented correctly in the `Busbar` ingest — every channel of one unit resolves
-to a single joint and shares one RoR/ΔT. Flagged for the design chat.
+**Multi-channel keying fixed (user request 2026-12-21).** Both halves of the
+`Busbar` ingest were keyed by **slaveID alone**, so a 4-channel module carrying
+four joints collapsed: `jointMap[j.slaveID] = j` **overwrote**, so all four
+legacy rows were attributed to whichever joint was last (four temperatures under
+one `joint_id`, three joints absent), and `sensorRor[sID]` meant they all shared
+one RoR. Now keyed by **(unit address, channel)**:
+
+- the relay writes `sensorRorCh[sID][ch]` / `sensordTCh[sID][ch]` from
+  ProcessLogic's `payload.channel` — the number was always there, the relay just
+  threw it away;
+- the ingest builds `jointMap[slaveID + ':' + channel]` and derives each row's
+  channel by **counting rows per unit**. That is exact, not a guess:
+  `writeLegacyModbusGlobals` emits one row per channel per slave **in channel
+  order** (`registerAddress = channel_addrs[k]` for `k = 0..channels-1`) and
+  `channel-decode.js` numbers channels by the same index (channel k ↔
+  `channel_addrs[k-1]`), so the k-th row for a unit *is* its channel k — the same
+  number ProcessLogic puts in the payload. The counter increments **before** the
+  joint lookup, so a commissioned channel with no joint still consumes its number
+  rather than shifting every later channel of that unit by one.
+- **New global names on purpose.** Writing `sensorRor[14][1]` while the old
+  `sensorRor[14]` still holds a *number* would be setting a property on a
+  primitive — silently lost or a throw. A fresh name makes the shape change safe
+  on a running panel; the old `sensorRor`/`sensordT` are now unused.
+- A draft row predating the `Ch` column is read as **channel 1**, so every
+  single-channel panel is untouched. On such a panel a multi-channel unit's
+  channels 2+ now find no joint and are **skipped rather than mis-filed** — we do
+  not know which joint owns them, and a gap is honest where a wrong attribution
+  is not.
 
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a

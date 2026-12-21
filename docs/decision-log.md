@@ -8404,3 +8404,70 @@ the design chat rather than changed unasked.
 
 Deploy: `git pull` → **re-import the flow**. No `src/` change, so no Node-RED
 restart is required for these fixes.
+
+---
+
+## 2026-12-21 (second pass) — A four-channel module was charting as one joint
+
+Follow-up to the ingest fixes above, which left this flagged rather than fixed.
+
+Both halves of the `Busbar` path keyed on **slaveID alone**:
+
+```js
+jointMap[j.slaveID] = j;                       // OVERWRITES
+global.set('sensorRor[' + sID + ']', ror);     // one slot per unit
+```
+
+A 4-channel module carrying four joints therefore produced one map entry. All
+four legacy rows resolved to whichever joint was written last, so four different
+temperatures charted under a single `joint_id`, the other three joints did not
+appear at all, and every one of them shared a single RoR value.
+
+### Deriving the channel, exactly rather than approximately
+
+The legacy rows carry `sID` and `sregisterAddress` but no channel, so the join
+to a joint (which has `slaveID` + `channel`) needed a mapping. It is not a guess:
+
+- `writeLegacyModbusGlobals` emits **one row per channel, per slave, in channel
+  order** — `for k in 0..channels-1 -> registerAddress = channel_addrs[k]`;
+- `channel-decode.js` numbers channels by the same index — channel k ↔
+  `channel_addrs[k-1]`.
+
+So the k-th row for a unit *is* its channel k, and that is the same number
+ProcessLogic puts in the payload that the relay keys on. Both ends were read
+before the change rather than assumed, which is what made a counter acceptable
+instead of a heuristic.
+
+**The counter increments BEFORE the joint lookup.** A commissioned channel with
+no joint mapped to it still consumes its channel number; skipping it there would
+shift every later channel of the same unit by one and chart channel 3's reading
+under channel 2's joint. A mutation that moves the increment after the lookup is
+caught by a test.
+
+### New global names, deliberately
+
+`sensorRorCh[sID][ch]`, not `sensorRor[sID][ch]`. On a running panel
+`sensorRor[14]` currently holds a **number**; writing `sensorRor[14][1]` would be
+setting a property on a primitive — silently discarded, or a throw. A fresh name
+makes the shape change safe at deploy time with no migration step, and the old
+keys simply go unused.
+
+### What is deliberately NOT guessed
+
+A draft row written before the `Ch` column has no channel and is read as channel
+1 — the default every other consumer applies, so every single-channel panel is
+untouched. On such a panel, channels 2+ of a multi-channel unit now find no joint
+and are **skipped**. Previously they were mis-filed under one joint. We genuinely
+do not know which joint owns them, and a gap is honest where a wrong attribution
+is not.
+
+### A test that passed for the wrong reason
+
+The first run of the new multi-channel tests reported **zero points emitted** and
+would have been easy to read as "the fixture is wrong". It was: the harness set
+`sensorData[20][0]` as a flat string key while the node reads it as a bracket
+**path**. A flat-key fake makes both nodes read `undefined` and a laxer test
+would have passed on it. The harness now resolves `a[b]` and `a[b][c]` the way
+Node-RED does, and the fixture writes through it.
+
+Deploy: `git pull` → **re-import the flow**. No `src/` change, no restart.
