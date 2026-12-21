@@ -655,6 +655,33 @@ describe('table headers stay pinned while scrolling (2026-09-01)', () => {
     assert.match(fmt, /\.data-stale\s*\{[^}]*color:/, 'the class must actually be styled');
   });
 
+  test('ProcessLogic rejects a fabricated 0 C joint reading (2026-12-21)', () => {
+    // The band rejects the implausible; this rejects the fabricated. A joint
+    // pinned at 0 dragged its EMA to 0, and on recovery RoR = 3 x (reading -
+    // EMA) sailed past the watch threshold for about a tau - the 2026-12-19
+    // alarm. ProcessLogic's own band comment already cited the ambient path as
+    // having "band + zero sentinel"; only the band half had ever been added.
+    const flows = JSON.parse(fs.readFileSync(FLOWS_PATH, 'utf8'));
+    const pl = flows.find((n) => /ProcessLogic/.test(n.name || ''));
+    assert.ok(pl, 'ProcessLogic must exist');
+
+    assert.match(pl.func, /ZERO_EPS_C != null && Math\.abs\(sensorVal\) <= ZERO_EPS_C/,
+      'the sentinel branch must be present');
+    assert.match(pl.func, /ZERO_EPS_C = _lim\.zeroEpsC/,
+      'and sourced from resolveSensorLimits, not a literal in the flow');
+    assert.match(pl.func, /let ZERO_EPS_C = null;/,
+      'it must default to DISABLED so a panel whose library is not loaded keeps '
+      + 'its previous behaviour rather than gaining an unexplainable fault');
+
+    // It must set the status that already freezes BOTH EMAs, drops the sample
+    // from the historian and raises SYSTEM|<joint>|SENSOR_FAULT - so the joint
+    // is reported, not silently unmonitored.
+    const branch = pl.func.slice(pl.func.indexOf('ZERO_EPS_C != null'));
+    assert.match(branch.slice(0, 120), /sensor_status = "Sensor_Error"/);
+    assert.match(pl.func, /const freeze =\s*\n\s*sensor_status === "Communication_Error" \|\|\s*\n\s*sensor_status === "Sensor_Error";/,
+      'Sensor_Error must still be what sets freeze');
+  });
+
   test('no per-FRAME node writes to flow/global context (2026-10-08)', () => {
     // `Tag Bus2` ran `flow.set('bus2_last_frame_ms', Date.now())` on every bus2
     // frame. `contextStorage.default` on these panels is localfilesystem, so a

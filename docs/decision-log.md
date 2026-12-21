@@ -8471,3 +8471,73 @@ would have passed on it. The harness now resolves `a[b]` and `a[b][c]` the way
 Node-RED does, and the fixture writes through it.
 
 Deploy: `git pull` → **re-import the flow**. No `src/` change, no restart.
+
+---
+
+## 2026-12-21 (third pass) — The zero sentinel the joint path never got
+
+ProcessLogic's plausibility-band comment, written when the band was added, says
+of the ambient path: *"the same shape (band + zero sentinel) since 2026-07-28."*
+Only the **band** half was ever implemented for joints. This adds the other half.
+
+**The band rejects the implausible; the sentinel rejects the fabricated.** A
+busduct joint in a live panel is never at `0.0 °C`. A Modbus register that reads
+exactly zero is what a disconnected or unpowered module returns — and it arrives
+**fresh, in-band and status-OK**, so every other check passes it. That is the
+same trap the ambient path was bitten by in July, when an unplugged transmitter
+answered a plausible 0.0 °C for ~20 minutes and produced false ΔT alarms.
+
+The joint failure is the mirror image. A joint pinned at 0 drags its EMA to 0;
+when real readings resume, `RoR = 3 × (reading − EMA)` stays above the watch
+threshold for roughly a tau. Measured against the real numbers:
+
+| 2 h of 0.0 °C, then 12 min of real 28.4 °C | EMA | RoR |
+|---|---|---|
+| without the sentinel | 12.82 | **46.75 °C/hr** |
+| with it | 28.40 | **0.00** |
+
+The panel logged 46.96–47.73 across five joints at 08:39:56 on 19/12. The
+reproduction lands inside that spread.
+
+### Decisions
+
+**`Sensor_Error`, not a new status.** It was tempting to invent `No_Data`,
+which is more honest about *what* happened. But `Sensor_Error` already sets
+`freeze`, and `freeze` gates **both** the temperature EMA and the ΔT EMA; the
+historian already drops non-OK samples; and the Alarm Manager already raises
+`SYSTEM|<joint>|SENSOR_FAULT`. Every behaviour wanted is already wired to that
+value, and a new one would be a value each consumer has to learn — with the
+usual failure mode of an unknown enum falling through a switch into the
+"healthy" branch. The operator is still **told**: a joint reading zero now
+raises a sensor fault rather than quietly charting nonsense.
+
+**One constant, two paths.** `threshold-resolver.js` imports `DEFAULT_ZERO_EPS`
+from `ambient-resolver.js` rather than restating `0.05`. Two numbers meaning the
+same thing is how they drift apart, and a test asserts they are identical.
+
+**Fail-safe default is OFF.** `ZERO_EPS_C` starts `null` and is only ever set
+from the library. A panel whose `busductConfigService` has not loaded keeps its
+previous behaviour rather than acquiring a new fault condition nobody can
+explain from the dashboard. This is the opposite of the band's default, and
+deliberately so: the band is a long-standing check that must survive a config
+read failure, while the sentinel is new behaviour that should not appear by
+accident. A mutation making it default to 0.05 fails a test.
+
+**Not configurable, and that is the design-chat item.** `sensor_fault` is
+`additionalProperties: false`, so a `zero_eps_c` knob is a schema change, and
+schema changes go to the design chat per the working agreement. The case to
+raise there is the one the ambient entry already flagged: a **genuinely
+sub-zero site**, which needs the sentinel disabled and the floor raised. No
+panel this ships into today sees 0 °C in service, so shipping the default
+without the knob is safe; shipping the knob without a decision would not be.
+
+### What to expect after deploy
+
+**This will surface faults that were previously silent.** Any joint that has
+been reading 0 — the 2026-09-05 screenshot already showed `J09 at exactly 0` —
+now raises `SYSTEM|<joint>|SENSOR_FAULT` instead of charting a fabricated
+measurement. That is the intended outcome, but it is a visible change on the
+Active Alarms page and should not be mistaken for a regression.
+
+Deploy: `git pull` → **restart Node-RED** (`src/alarms/` changed) → **re-import
+the flow**.

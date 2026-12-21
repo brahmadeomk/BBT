@@ -719,6 +719,44 @@ one RoR. Now keyed by **(unit address, channel)**:
   not know which joint owns them, and a gap is honest where a wrong attribution
   is not.
 
+**Zero sentinel on the JOINT path (user request 2026-12-21) — the missing half.**
+ProcessLogic's own plausibility-band comment already cited the ambient path as
+having *"the same shape (band + zero sentinel) since 2026-07-28"*, but only the
+**band** half was ever added to joints. The band rejects the *implausible*; the
+sentinel rejects the **fabricated**: a busduct joint in a live panel is never at
+`0.0 °C`, and a Modbus register reading exactly zero is what a disconnected or
+unpowered module returns — **fresh, in-band and status-OK**, so every other check
+passed it. A joint pinned at 0 dragged its EMA to 0, and on recovery
+`RoR = 3 × (reading − EMA)` sailed past the watch threshold for roughly a tau.
+That is the 2026-12-19 alarm (five joints in one second, RoR ~47 against 10).
+Reproduced and fixed, measured on the real numbers:
+
+| 2 h of 0.0 °C then 12 min of real 28.4 °C | EMA | RoR |
+|---|---|---|
+| before | 12.82 | **46.75 °C/hr** (observed 46.96–47.73) |
+| after | 28.40 | **0.00** |
+
+- **`Sensor_Error`, not a new status.** It already sets `freeze`, which stops
+  **both** the temperature EMA and the ΔT EMA; the historian already drops
+  non-OK samples; and the Alarm Manager already raises
+  `SYSTEM|<joint>|SENSOR_FAULT`. So the joint is **reported**, not silently
+  unmonitored — and no consumer has to learn a new value.
+- **One constant, two paths.** `threshold-resolver.js` imports
+  `DEFAULT_ZERO_EPS` (0.05) from `ambient-resolver.js` and returns it as
+  `resolveSensorLimits().zeroEpsC`, beside the band it already resolved. Two
+  numbers meaning the same thing is how they drift apart.
+- **Fail-safe default is OFF.** `ZERO_EPS_C` starts `null` in ProcessLogic and
+  is only ever set from the library, so a panel whose library is not loaded keeps
+  its previous behaviour rather than acquiring a fault condition it cannot
+  explain. Pinned by a test.
+- **NOT configurable yet, deliberately.** `sensor_fault` is
+  `additionalProperties: false`, so a knob is a **schema change** and those go to
+  the design chat. **A genuinely sub-zero site needs that knob** (set it null and
+  raise the floor) — that is the case to raise there.
+- **Expect this to surface faults that were previously silent.** A joint that
+  has been reading 0 now raises a sensor fault instead of quietly charting
+  nonsense; the 2026-09-05 screenshot already showed `J09 at exactly 0`.
+
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a
 slave (`joints[].channel`; drafts predating the column default to 1).

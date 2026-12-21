@@ -154,6 +154,12 @@ const DEFAULT_SENSOR_MAX_C = 150;
 const DEFAULT_SENSOR_MIN_C = -40;
 const CEILING_BOUNDS = { min: 100, max: 500 }; // mirrors the schema
 
+// THE SAME epsilon the ambient path has used since 2026-07-28, imported rather
+// than restated so the two cannot drift apart. A busduct joint in a live panel
+// is never at 0.0 C; a Modbus register that reads exactly zero is the no-data
+// value, not a measurement.
+const { DEFAULT_ZERO_EPS } = require('../config-service/ambient-resolver');
+
 function resolveSensorLimits(runtimeCfg) {
   const raw = runtimeCfg?.sensor_fault?.sensor_error_above_c;
   const usable =
@@ -165,6 +171,13 @@ function resolveSensorLimits(runtimeCfg) {
     maxC: usable ? raw : DEFAULT_SENSOR_MAX_C,
     minC: DEFAULT_SENSOR_MIN_C,
     configured: usable,
+    // The zero sentinel, completing the "band + zero" shape the ambient path
+    // has had since 2026-07-28 and that ProcessLogic's own band comment already
+    // cites. NOT configurable yet: `sensor_fault` is `additionalProperties:
+    // false`, so a knob here is a schema change and schema changes go to the
+    // design chat. A genuinely sub-zero site needs that knob (set it null and
+    // raise the floor), which is the case to raise there.
+    zeroEpsC: DEFAULT_ZERO_EPS,
   };
 }
 
@@ -212,4 +225,5 @@ module.exports = {
   resolveSensorLimits,
   DEFAULT_SENSOR_MAX_C,
   DEFAULT_SENSOR_MIN_C,
+  DEFAULT_ZERO_EPS,
 };

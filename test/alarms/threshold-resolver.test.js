@@ -261,3 +261,90 @@ test('the Alarm Manager actually uses it', async (t) => {
     assert.ok(fn.slice(i - 400, i + 400).includes('catch'), 'the resolve is inside a try/catch');
   });
 });
+
+test('the zero sentinel, completing the band (2026-12-21)', async (t) => {
+  /*
+   * The band rejects the IMPLAUSIBLE; the sentinel rejects the FABRICATED. A
+   * busduct joint in a live panel is never at 0.0 C - a Modbus register reading
+   * exactly zero is what a disconnected or unpowered module returns, fresh and
+   * in-band and status-OK, so every other check passes it.
+   *
+   * ProcessLogic's own band comment already cited the ambient path as having
+   * "band + zero sentinel" since 2026-07-28. Only the band half was ever added
+   * to the joint path. The missing half is what let a joint pinned at 0 drag its
+   * EMA down and, on recovery, drive RoR = 3 x (reading - EMA) past the watch
+   * threshold for about a tau - the 2026-12-19 alarm (five joints, one second,
+   * RoR ~47 against a threshold of 10).
+   */
+  const { resolveSensorLimits, DEFAULT_ZERO_EPS } = require('../../src/alarms/threshold-resolver');
+  const { DEFAULT_ZERO_EPS: AMBIENT_EPS } = require('../../src/config-service/ambient-resolver');
+
+  await t.test('is ONE constant shared with the ambient path, not a second copy', () => {
+    // Two numbers meaning the same thing is how they drift apart.
+    assert.strictEqual(DEFAULT_ZERO_EPS, AMBIENT_EPS);
+  });
+
+  await t.test('is returned by resolveSensorLimits, beside the band', () => {
+    const r = resolveSensorLimits({ sensor_fault: { sensor_error_above_c: 150 } });
+    assert.strictEqual(r.zeroEpsC, DEFAULT_ZERO_EPS);
+    assert.strictEqual(r.minC, -40);
+    assert.strictEqual(r.maxC, 150);
+  });
+
+  await t.test('is present even when the alarm config is missing or junk', () => {
+    // The band already falls back to datasheet defaults rather than losing the
+    // sensor-fault check; the sentinel must not be the one part that vanishes.
+    for (const cfg of [undefined, null, {}, { sensor_fault: {} }, { sensor_fault: { sensor_error_above_c: 'x' } }]) {
+      assert.strictEqual(resolveSensorLimits(cfg).zeroEpsC, DEFAULT_ZERO_EPS,
+        `zeroEpsC must survive cfg ${JSON.stringify(cfg)}`);
+    }
+  });
+
+  await t.test('the rule it drives: only a near-zero reading is rejected by it', () => {
+    // ProcessLogic's status ladder, verbatim.
+    const lim = resolveSensorLimits({ sensor_fault: { sensor_error_above_c: 150 } });
+    const status = (val, st = 'ok') => {
+      if (st === 'err') return 'Communication_Error';
+      if (!Number.isFinite(val)) return 'Sensor_Error';
+      if (val > lim.maxC || val < lim.minC) return 'Sensor_Error';
+      if (lim.zeroEpsC != null && Math.abs(val) <= lim.zeroEpsC) return 'Sensor_Error';
+      return 'OK';
+    };
+    assert.strictEqual(status(0), 'Sensor_Error', 'exact zero is the no-data value');
+    assert.strictEqual(status(0.05), 'Sensor_Error', 'the epsilon is inclusive');
+    assert.strictEqual(status(-0.05), 'Sensor_Error', 'and symmetric');
+    assert.strictEqual(status(0.06), 'OK', 'just outside it is a reading');
+    assert.strictEqual(status(-0.06), 'OK');
+    // A real panel must be untouched.
+    for (const v of [28.4, 31.39, 60, 149.9, -39.9]) {
+      assert.strictEqual(status(v), 'OK', `${v} C is a real reading`);
+    }
+    // The band still owns its own cases.
+    assert.strictEqual(status(-273), 'Sensor_Error');
+    assert.strictEqual(status(151), 'Sensor_Error');
+    assert.strictEqual(status(25, 'err'), 'Communication_Error');
+  });
+
+  await t.test('it stops the EMA poisoning that produced the alarm', () => {
+    // The whole point, end to end: 2h of fabricated zeros then real readings.
+    const lim = resolveSensorLimits({ sensor_fault: { sensor_error_above_c: 150 } });
+    const tau = 20 * 60, step = 0.5;
+    const run = (useSentinel) => {
+      let ema = null, ror = 0;
+      const feed = (v) => {
+        const freeze = !Number.isFinite(v) || v > lim.maxC || v < lim.minC ||
+          (useSentinel && lim.zeroEpsC != null && Math.abs(v) <= lim.zeroEpsC);
+        if (ema === null) { if (!freeze) ema = v; return; }
+        if (!freeze) { ema += Math.min(1, step / tau) * (v - ema); ror = (v - ema) / tau * 3600; }
+      };
+      for (let i = 0; i < 2 * 3600 / step; i += 1) feed(0);      // dead period
+      for (let i = 0; i < 12 * 60 / step; i += 1) feed(28.4);    // readings resume
+      return { ema, ror };
+    };
+    const before = run(false);
+    const after = run(true);
+    assert.ok(before.ror > 40, `without the sentinel RoR reaches ${before.ror.toFixed(2)} (observed ~47)`);
+    assert.ok(Math.abs(after.ror) < 0.01, `with it RoR stays ${after.ror.toFixed(2)}`);
+    assert.ok(Math.abs(after.ema - 28.4) < 0.01, 'the EMA initialises from the first REAL reading');
+  });
+});
