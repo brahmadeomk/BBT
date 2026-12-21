@@ -8289,3 +8289,118 @@ flow**. Then `node tools/bus-load.js` on the panel before touching
 `inter_frame_ms` — and note that `poll_interval_s`, what the UI shows and R10
 validates, never reaches the Nano: `compileNanoJob` emits
 `comm = [inter_frame_ms x 1000, baud, timeout_ms]`.
+
+---
+
+## 2026-12-21 — The RoR trend had been flat-zero for three days, and it was a crash
+
+**Live report:** Active Alarms showed `J14: RoR 47.39 ≥ 10` (plus J15–J18, all in
+the same second) while the Grafana RoR panel read a flat zero across the whole
+window.
+
+### Two wrong turns of mine, recorded because both shaped the investigation
+
+**First**, I diagnosed the alarm from the chart and from
+`src/historian/influx-points.js`, reasoning that because that module drops any
+sample whose `sensor_status` isn't OK, a flat zero *must* be real recorded data —
+so the sensors were answering zero and poisoning the EMA.
+
+**That module is not the ingest this panel uses.** The user produced
+`flows_Influx_Ingest.json`: a second, legacy writer on the `modbusMaster_V2` tab
+(`2978fd45db77d953`), measurement **`Busbar`**, fields `value`/`RoR`/`dT`, tags
+`type`/`zone`/`zone_id` — which match the dashboard's `field2`/`zone` variables
+exactly. It has no status check at all and converts missing data to zero.
+
+**Second**, I had reported that node as absent from the repo. It is in
+`flows_BBT.json`, byte-identical. My grep was `Busbar"`, which cannot match
+across JSON string escaping. The lesson is the one this project keeps relearning
+from the other direction: *check the artifact, not a pattern you expect it to
+contain*. Reading the node by id took one command and would have been right.
+
+### The actual cause
+
+```js
+var ror = msg.payload.ror
+var dT  = msg.payload.deltaT.ema      // <- no guard
+global.set('sensorRor['+sID+']', ror) // <- never reached
+```
+
+ProcessLogic sets `deltaT = null` whenever no usable ambient resolves ("No usable
+ambient -> ΔT is deliberately NOT computed"). **AMBIENT_101 was blacklisted on
+18/12 at 15:00.** From that moment this relay threw a `TypeError` on every joint
+message — and `ror`, which does not depend on the ambient at all, is read on the
+line *above* the throw and written on the line *below* it. So a dead ambient
+silently took the RoR trend down with it.
+
+With `sensorRor[]` never updating, the ingest's `validateValue(undefined)`
+supplied `0`, and InfluxDB stored it as a genuine measurement. Three days of
+flat-zero RoR and ΔT, with nothing anywhere saying so.
+
+```
+ambient OK   -> sensorRor[14] = 47.39
+ambient DEAD -> THROWS: TypeError: Cannot read properties of null (reading 'ema')
+                sensorRor[14] = undefined  (never written)
+=> graph reads validateValue(undefined) = 0
+```
+
+### The second defect, in the same file
+
+```js
+function validateValue(value, def) { return isNaN(value) ? (def || 0) : Number(value); }
+```
+
+`undefined` → `0`. And `null` → `0` as well, because `isNaN(null)` is **false**,
+so null falls through to `Number(null)`, which is also 0. Every missing value
+became a real measurement of zero.
+
+The node's own ambient block had already been fixed for precisely this, and says
+so: *"No reading -> omit the point entirely. Writing 0 would store a fabricated
+ambient that looks like a real measurement (the same 0-as-no-data trap that
+produced false ΔT alarms upstream)."* The joint loop immediately above it was
+left marked *"Your existing working logic (UNCHANGED)"* — and still had the trap.
+**A fix applied to one loop and not the one above it is the shape to watch for.**
+
+### What was decided
+
+- **Guard the ΔT access, and write null rather than leaving the key untouched.**
+  An unwritten key keeps serving the last ΔT from before the ambient died. A
+  stale number that looks live is worse than no number — the same
+  withhold-don't-hand-on rule as the BMS sentinel and the RTC-sync refusal.
+- **Omit, never fabricate.** No temperature → no point, so the trend gaps. RoR
+  and ΔT are omitted *individually*, because a live temperature should not be
+  lost merely because the ambient is down — which is this panel's state now.
+- **Absent is not zero, and zero is not absent.** A device that actively answers
+  `0.0 °C` is a different question, still open: `ambient-resolver.js` has a zero
+  sentinel, the joint path does not. This change deliberately does not decide it,
+  and a test pins that a genuine 0.0 still records.
+
+### The alarm itself
+
+The graph was never evidence — it had been blind since 18/12. The alarm value
+stands on its own: RoR 47.39 means ProcessLogic's EMA was 15.8 °C below the
+reading, which still points at a recovery step (RoR = 3 × gap at a 20-minute
+window). But the chart's zeros no longer prove the sensors were answering zero,
+and I had claimed they did.
+
+### Historian disabled
+
+User: not using it. Verified self-contained before touching it — its only inbound
+wiring is the two KPI link-outs, it owned the entire **Trends** dashboard tab
+(one `ui_group`, no other widgets), and nothing outside it reads `bt_kpi`. Flow
+tab and `ui_tab` both marked `disabled`, **not deleted**.
+
+One real consequence, pinned by a test rather than left to be found later:
+**`KPI Stream - Ambient` now has no live consumer.** Harmless — ambient still
+reaches Grafana through the legacy `sensorData` path, and ProcessLogic computes
+ΔT from its own ambient state, not that tap — but it is true, so it is written
+down. The joint tap still feeds Cloud Gateway and BMS.
+
+### Still wrong, not fixed
+
+`sensorRor[]`/`sensordT[]` are keyed by **slaveID**, and `jointMap[j.slaveID] = j`
+overwrites. A multi-channel module therefore cannot be represented: every channel
+of one unit collapses to a single joint and shares one RoR/ΔT value. Flagged for
+the design chat rather than changed unasked.
+
+Deploy: `git pull` → **re-import the flow**. No `src/` change, so no Node-RED
+restart is required for these fixes.

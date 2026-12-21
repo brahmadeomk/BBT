@@ -645,6 +645,56 @@ Re-checked against both paths by tracing the wires from each `serial in`:
   predicted: it halves the *sweep time* (R10 headroom) and adds a second stream
   of identical work. The tool asserts this directly.
 
+**There are TWO InfluxDB writers, and the live trends come from the legacy one
+(user report 2026-12-21).** Alarms showed `J14: RoR 47.39` while the Grafana RoR
+trend read a flat zero. The cause was neither the alarm nor the dashboard:
+`src/historian/influx-points.js` (measurement **`bt_kpi`**) is *not* the path the
+panel's Grafana reads. A second, legacy writer on the `modbusMaster_V2` tab
+(node `2978fd45db77d953`, measurement **`Busbar`**, fields `value`/`RoR`/`dT`,
+tags `type`/`zone`/`zone_id`) is. Two defects in it, both fixed:
+
+- **A crash that had silenced RoR and ΔT for three days.** The relay node
+  (`fc5e513372ff7453`) that fills the `sensorRor[]`/`sensordT[]` globals did
+  `msg.payload.deltaT.ema` **with no guard**. ProcessLogic sets `deltaT = null`
+  whenever no usable ambient resolves, so from the moment AMBIENT_101 was
+  blacklisted (18/12 15:00) it threw a `TypeError` on *every* joint message —
+  and `ror` is read on the line **above** the throw and written on the line
+  **below** it, so a dead ambient silently took RoR down with it. Now guarded,
+  and ΔT is written as an explicit **null** rather than left untouched: an
+  unwritten key keeps serving the last ΔT from before the ambient failed, and a
+  stale number that looks live is worse than no number.
+- **Missing data was written as a real measurement of zero.** `validateValue()`
+  did `isNaN(value) ? (def || 0) : Number(value)` — turning **both** `undefined`
+  and `null` into `0`, since `isNaN(null)` is false. Replaced by `numOrNull`:
+  no temperature → **the point is omitted entirely** (the gap marks the outage),
+  and RoR/ΔT are omitted **individually** when absent so a live temperature is
+  not lost just because the ambient is down. The node's own ambient block had
+  already been fixed for exactly this (*"the same 0-as-no-data trap that produced
+  false ΔT alarms upstream"*); the joint loop above it was still marked
+  *"UNCHANGED"* and still had it. **Scope:** this rejects ABSENT data only — a
+  device that actively *answers* `0.0 °C` is the separate zero-sentinel question
+  (`ambient-resolver.js` has one, the joint path still does not).
+
+`test/flows-influx-ingest.test.js` runs both nodes' source straight out of
+`flows_BBT.json`, so it pins the deployable artifact rather than a copy.
+
+**The Historian flow tab is DISABLED (user decision 2026-12-21, "we are not
+using historian tab").** Verified self-contained first: its only inbound wiring
+is the two KPI link-outs, it owned the whole **Trends** dashboard tab (one
+`ui_group`, no other widgets), and nothing outside it reads `bt_kpi`. Both the
+flow tab and the `Trends` `ui_tab` are marked `disabled` — **not deleted**, so
+re-enabling is clearing two flags. **One real consequence, pinned by a test
+rather than left to be discovered:** `KPI Stream - Ambient` now has **no live
+consumer**. Harmless — ambient still reaches Grafana through the legacy
+`sensorData` path the `Busbar` ingest reads, and ProcessLogic computes ΔT from
+its own ambient state, not from that tap. The **joint** tap still feeds Cloud
+Gateway and BMS.
+
+**Known, not fixed:** `sensorRor[]`/`sensordT[]` are keyed by **slaveID**, and
+`jointMap[j.slaveID] = j` overwrites, so a multi-channel module cannot be
+represented correctly in the `Busbar` ingest — every channel of one unit resolves
+to a single joint and shares one RoR/ΔT. Flagged for the design chat.
+
 **Joint channel mapping (user requirement 2026-07-14):** the joint
 table has a `Ch` column — each joint maps one dedicated channel of a
 slave (`joints[].channel`; drafts predating the column default to 1).
