@@ -429,11 +429,38 @@ live outside the payload, so only the ordering is recomputed — unlike the join
 and zone tables, where the *data* was the live user state (the 2026-07 data-loss
 bug). `#` and `Action` stay plain; the blanket `th { cursor: pointer }` was
 narrowed to `th.sortable`, since it had been promising a click on every heading
-while none of them did anything. `test/flows-active-alarms-sort.test.js` runs
-the template's own script out of `flows_BBT.json` against a stub scope — the
-ordering is plain JS, so it is testable despite living in a `ui_template`.
-**Needs a live re-test on the Pi** like any other flow change; Alarm History is
-untouched and still unsorted.
+while none of them did anything.
+
+**Alarm History sorts too (user request 2026-12-22), but its default was
+already right.** The backend (`f76a6fd937f91835`) hands that table
+`history.slice(-400).reverse()`, so the most recently *cleared* alarm was
+already on top — what was missing there was only the headings. Default is now
+`clearedTs` descending, which **reproduces the previous view exactly** while
+stating the ordering instead of relying on the array's append order. **Cleared
+time, not raised time**, is what "latest" means in a log of cleared alarms: an
+alarm raised three days ago and cleared a minute ago is the log's newest entry,
+and defaulting to `raisedTs` would bury it under yesterday's. Raised is one tap
+away. Seven headings sort (Raised, Joint, Zone, Level, Ack, Cleared,
+Description); `#` is page-offset and Status reads `CLEARED` on every row, so
+both stay plain, and the optional Ack/Cleared headings keep their `ng-if` —
+without it, hiding a column would leave its heading behind with no cells under
+it. Three things this table needed that Active Alarms did not: the **whole list
+is sorted and only then paged** (sorting the visible page reorders ten rows,
+leaves the other 390 where they were, and looks like it worked); **sorting
+returns to page 1**, since page 3 of a freshly reordered list is nobody's
+destination and the `#` column is page-offset; and the **CSV export follows the
+table order**, because a file ordered differently from the table it came from is
+a bug report waiting to happen. A **never-acknowledged** alarm has no `ackTs`
+and sinks to the bottom of a descending Ack sort, which is where "never acked"
+belongs. The comparator is deliberately a **second copy** — a `ui_template`
+cannot `require()` a module, so the alternative was no sorting here at all; the
+one constant whose drift would be silent and wrong (`LEVEL_RANK`) is pinned
+equal across both templates by test.
+
+`test/flows-alarm-table-sort.test.js` runs **both** templates' own scripts out
+of `flows_BBT.json` against a stub scope — the ordering is plain JS, so it is
+testable despite living in a `ui_template`. **Both need a live re-test on the
+Pi** like any other flow change.
 
 **Joint ID format widened to 6 characters (user request 2026-08-31):**
 `joints[].joint_id` was `^J[0-9]{2,3}$` — a literal `J` plus 2-3 digits, so
