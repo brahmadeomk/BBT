@@ -408,6 +408,33 @@ and the HMI need not parse a display string (the `joint_name` precedent); an
 added optional field, so the wire contract stays `v: 1`. The whole thing is in a
 `try/catch` that defaults to no suffix — a label must never stop an alarm.
 
+**Active Alarms: newest on top, and every heading sorts (user request
+2026-12-22).** The table rendered in whatever order the backend built its array,
+so the oldest alarm led the list and the five that had just fired sat at the
+bottom — the wrong way round for the one page an operator opens to see *what
+just happened*. Default is now `raisedTs` descending, and the six data headings
+(Raised, Location, Zone, Level, Description, Status) are clickable, toggling
+direction on a second tap with a ▼/▲ marker. Entirely in the `ui_template`
+(`24acd52109175c6b`): the same array the backend sends is also mirrored to
+`global.busbartherm.activeAlarms`, fed to the BMS rollup and written to the
+history CSV, and none of those may change order because somebody tapped a
+heading. Three decisions worth keeping: **Level sorts by severity, not by
+name** — a string sort reads right only by accident (A-Z gives CRITICAL,
+WARNING, WATCH, i.e. severity *descending*), so it would need the direction
+inverted and any renamed or added level would silently reorder the list.
+**Ties always break newest-first**, whatever column is chosen, so grouping by
+level or zone cannot bury that group's most recent alarm at the bottom of it.
+And the 5 s refresh **cannot clobber the chosen column**: `sortKey`/`sortDesc`
+live outside the payload, so only the ordering is recomputed — unlike the joint
+and zone tables, where the *data* was the live user state (the 2026-07 data-loss
+bug). `#` and `Action` stay plain; the blanket `th { cursor: pointer }` was
+narrowed to `th.sortable`, since it had been promising a click on every heading
+while none of them did anything. `test/flows-active-alarms-sort.test.js` runs
+the template's own script out of `flows_BBT.json` against a stub scope — the
+ordering is plain JS, so it is testable despite living in a `ui_template`.
+**Needs a live re-test on the Pi** like any other flow change; Alarm History is
+untouched and still unsorted.
+
 **Joint ID format widened to 6 characters (user request 2026-08-31):**
 `joints[].joint_id` was `^J[0-9]{2,3}$` — a literal `J` plus 2-3 digits, so
 4 characters maximum. Sites name joints to their own convention (riser/floor
